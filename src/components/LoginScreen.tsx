@@ -38,7 +38,37 @@ function getOrCreateDeviceId(): string {
   }
 }
 
-const UNSAFE_LOGIN_INPUT_RE = /(?:<script\b|javascript:|__proto__|\$ne\b|\$where\b|'\s*or\s+['"\d]+=['"\d]+|\0)/i;
+async function readJsonSafely(res: Response): Promise<Record<string, unknown>> {
+  const text = await res.text();
+  if (!text) return {};
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    throw new Error(
+      res.status >= 500
+        ? `সার্ভার এরর (${res.status}): অনুগ্রহ করে Vercel Runtime Logs চেক করুন।`
+        : text.slice(0, 140) || `অপ্রত্যাশিত রেসপন্স (${res.status})`
+    );
+  }
+}
+
+function formatFirebaseErrorMessage(err: unknown): string {
+  const rawMessage = err instanceof Error ? err.message : 'গুগল সাইন-ইন সম্পন্ন করা যায়নি।';
+  if (rawMessage.includes('auth/popup-blocked')) {
+    return 'ব্রাউজার গুগল সাইন-ইন পপআপ ব্লক করেছে। Address bar থেকে Pop-ups Allow করুন এবং ad-blocker সাময়িক বন্ধ রেখে আবার চেষ্টা করুন।';
+  }
+  if (rawMessage.includes('auth/popup-closed-by-user')) {
+    return 'সাইন-ইন পপআপটি বন্ধ করে দেওয়া হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।';
+  }
+  if (rawMessage.includes('auth/unauthorized-domain')) {
+    return 'এই ডোমেইনটি Firebase Authorized domains লিস্টে নেই। Firebase Console-এ ডোমেইনটি যোগ করুন।';
+  }
+  return rawMessage;
+}
+
+const UNSAFE_LOGIN_INPUT_RE =
+  /(?:<script\b|javascript:|__proto__|\$ne\b|\$where\b|'\s*or\s+['"\d]+=['"\d]+|\0)/i;
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenticated }) => {
   const [email, setEmail] = useState('');
@@ -98,16 +128,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: cleanEmail, password, deviceId }),
       });
-      const data = await res.json();
+      const data = await readJsonSafely(res);
       if (res.status === 429) {
         const waitSec = Math.max(5, Number(data.retryAfterSec || 60));
         setLockoutSec(waitSec);
-        throw new Error(data.detail || `অতিরিক্ত চেষ্টা করা হয়েছে। ${waitSec} সেকেন্ড পর আবার চেষ্টা করুন।`);
+        throw new Error(
+          typeof data.detail === 'string'
+            ? data.detail
+            : `অতিরিক্ত চেষ্টা করা হয়েছে। ${waitSec} সেকেন্ড পর আবার চেষ্টা করুন।`
+        );
       }
       if (!res.ok) {
-        throw new Error(data.detail || 'লগইন ব্যর্থ হয়েছে।');
+        throw new Error(typeof data.detail === 'string' ? data.detail : 'লগইন ব্যর্থ হয়েছে।');
       }
-      onAuthenticated(data.token, data.user);
+      if (typeof data.token !== 'string' || !data.user) {
+        throw new Error('সার্ভার থেকে সঠিক লগইন ডেটা পাওয়া যায়নি।');
+      }
+      onAuthenticated(data.token, data.user as AuthUser);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'লগইন করা যায়নি।');
     } finally {
@@ -126,20 +163,27 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ idToken }),
       });
-      const data = await res.json();
+      const data = await readJsonSafely(res);
       if (res.status === 429) {
         const waitSec = Math.max(5, Number(data.retryAfterSec || 60));
-        throw new Error(data.detail || `অতিরিক্ত প্রচেষ্টা শনাক্ত হয়েছে। ${waitSec} সেকেন্ড পর আবার চেষ্টা করুন।`);
+        throw new Error(
+          typeof data.detail === 'string'
+            ? data.detail
+            : `অতিরিক্ত প্রচেষ্টা শনাক্ত হয়েছে। ${waitSec} সেকেন্ড পর আবার চেষ্টা করুন।`
+        );
       }
       if (!res.ok) {
-        throw new Error(data.detail || 'অ্যাডমিন যাচাই ব্যর্থ হয়েছে।');
+        throw new Error(
+          typeof data.detail === 'string' ? data.detail : 'অ্যাডমিন যাচাই ব্যর্থ হয়েছে।'
+        );
+      }
+      if (typeof data.token !== 'string' || !data.user) {
+        throw new Error('সার্ভার থেকে সঠিক অ্যাডমিন সেশন পাওয়া যায়নি।');
       }
       setAdminModalOpen(false);
-      onAuthenticated(data.token, data.user);
+      onAuthenticated(data.token, data.user as AuthUser);
     } catch (err) {
-      setAdminError(
-        err instanceof Error ? err.message : 'গুগল সাইন-ইন সম্পন্ন করা যায়নি।'
-      );
+      setAdminError(formatFirebaseErrorMessage(err));
     } finally {
       setAdminSigningIn(false);
     }
@@ -226,7 +270,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
               disabled={submitting || lockoutSec > 0}
               className="btn-glossy btn-primary-neon flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 py-3 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
             >
-              {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
+              {submitting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Lock className="h-4 w-4" />
+              )}
               <span>
                 {lockoutSec > 0
                   ? `অপেক্ষা করুন (${lockoutSec}s)`
@@ -320,7 +368,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
                   />
                 </svg>
               )}
-              <span>{adminSigningIn ? 'ফায়ারবেস যাচাই হচ্ছে...' : 'Google দিয়ে সরাসরি সাইন ইন করুন'}</span>
+              <span>
+                {adminSigningIn ? 'ফায়ারবেস যাচাই হচ্ছে...' : 'Google দিয়ে সরাসরি সাইন ইন করুন'}
+              </span>
             </button>
           </div>
         </div>

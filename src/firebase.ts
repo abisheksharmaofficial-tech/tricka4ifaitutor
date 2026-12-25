@@ -1,8 +1,10 @@
 import { initializeApp } from 'firebase/app';
 import {
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -135,19 +137,27 @@ export interface GlobalModelFirestoreMeta {
   version: number;
 }
 
-export async function signInConnectedAdminWithGoogle(): Promise<{
+export interface AdminSignInResult {
   idToken: string;
   email: string;
   uid: string;
-}> {
+  redirecting?: false;
+}
+
+export interface AdminRedirectPendingResult {
+  redirecting: true;
+}
+
+function createAdminGoogleProvider(): GoogleAuthProvider {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({
     login_hint: ALLOWED_ADMIN_EMAIL,
     prompt: 'select_account',
   });
+  return provider;
+}
 
-  const cred = await signInWithPopup(auth, provider);
-  const user = cred.user;
+async function finalizeConnectedAdminUser(user: User): Promise<AdminSignInResult> {
   const email = String(user.email || '').trim().toLowerCase();
 
   if (!user.emailVerified || email !== ALLOWED_ADMIN_EMAIL) {
@@ -187,7 +197,33 @@ export async function signInConnectedAdminWithGoogle(): Promise<{
 
   await testConnection();
   const idToken = await user.getIdToken(true);
-  return { idToken, email: ALLOWED_ADMIN_EMAIL, uid: user.uid };
+  return { idToken, email: ALLOWED_ADMIN_EMAIL, uid: user.uid, redirecting: false };
+}
+
+export async function signInConnectedAdminWithGoogle(): Promise<
+  AdminSignInResult | AdminRedirectPendingResult
+> {
+  const provider = createAdminGoogleProvider();
+
+  try {
+    const cred = await signInWithPopup(auth, provider);
+    return await finalizeConnectedAdminUser(cred.user);
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    const message = err instanceof Error ? err.message : '';
+    if (code === 'auth/popup-blocked' || message.includes('auth/popup-blocked')) {
+      await signInWithRedirect(auth, provider);
+      return { redirecting: true };
+    }
+    throw err;
+  }
+}
+
+export async function completeAdminRedirectSignIn(): Promise<AdminSignInResult | null> {
+  const cred = await getRedirectResult(auth);
+  if (!cred || !cred.user) return null;
+  return await finalizeConnectedAdminUser(cred.user);
 }
 
 export async function syncGlobalModelToFirestore(meta: GlobalModelFirestoreMeta): Promise<void> {

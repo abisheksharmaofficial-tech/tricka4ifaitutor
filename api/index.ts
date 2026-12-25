@@ -1,10 +1,23 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { getExpressApp } from '../server.js';
+import 'express';
+import 'firebase-admin/app';
+import 'firebase-admin/auth';
+import 'ws';
+
+type ExpressHandler = (req: IncomingMessage, res: ServerResponse) => unknown;
+
+let cachedApp: ExpressHandler | null = null;
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   try {
-    const app = await getExpressApp();
-    return app(req as Parameters<typeof app>[0], res as Parameters<typeof app>[1]);
+    if (!cachedApp) {
+      const serverModulePath = './_server.mjs';
+      const mod = (await import(serverModulePath)) as {
+        getExpressApp: () => Promise<ExpressHandler>;
+      };
+      cachedApp = await mod.getExpressApp();
+    }
+    return cachedApp(req, res);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Internal server error';
     console.error('[Vercel API Handler Crash]:', err);
@@ -15,7 +28,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         JSON.stringify({
           detail: 'সার্ভারের অভ্যন্তরীণ সমস্যা হয়েছে।',
           code: 'SERVERLESS_INIT_FAILED',
-          error: process.env.NODE_ENV === 'production' ? undefined : message,
+          error: message,
         })
       );
     }

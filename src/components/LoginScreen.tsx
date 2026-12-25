@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Eye,
@@ -11,7 +11,10 @@ import {
   X,
 } from 'lucide-react';
 import type { AuthUser } from '../types';
-import { signInConnectedAdminWithGoogle } from '../firebase';
+import {
+  completeAdminRedirectSignIn,
+  signInConnectedAdminWithGoogle,
+} from '../firebase';
 import { TrickA4ifLogo } from './TrickA4ifLogo';
 
 interface LoginScreenProps {
@@ -85,13 +88,65 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
   const [adminSigningIn, setAdminSigningIn] = useState(false);
   const [adminError, setAdminError] = useState('');
 
-  React.useEffect(() => {
+  useEffect(() => {
     if (lockoutSec <= 0) return;
     const timer = window.setInterval(() => {
       setLockoutSec((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
     return () => window.clearInterval(timer);
   }, [lockoutSec]);
+
+  const exchangeFirebaseAdminToken = async (idToken: string) => {
+    const res = await fetch('/api/auth/firebase-admin', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken }),
+    });
+    const data = await readJsonSafely(res);
+    if (res.status === 429) {
+      const waitSec = Math.max(5, Number(data.retryAfterSec || 60));
+      throw new Error(
+        typeof data.detail === 'string'
+          ? data.detail
+          : `অতিরিক্ত প্রচেষ্টা শনাক্ত হয়েছে। ${waitSec} সেকেন্ড পর আবার চেষ্টা করুন।`
+      );
+    }
+    if (!res.ok) {
+      throw new Error(
+        typeof data.detail === 'string' ? data.detail : 'অ্যাডমিন যাচাই ব্যর্থ হয়েছে।'
+      );
+    }
+    if (typeof data.token !== 'string' || !data.user) {
+      throw new Error('সার্ভার থেকে সঠিক অ্যাডমিন সেশন পাওয়া যায়নি।');
+    }
+    setAdminModalOpen(false);
+    onAuthenticated(data.token, data.user as AuthUser);
+  };
+
+  useEffect(() => {
+    let active = true;
+    const finishRedirectLogin = async () => {
+      try {
+        const result = await completeAdminRedirectSignIn();
+        if (!active || !result) return;
+        setAdminModalOpen(true);
+        setAdminSigningIn(true);
+        setAdminError('');
+        await exchangeFirebaseAdminToken(result.idToken);
+      } catch (err) {
+        if (!active) return;
+        setAdminModalOpen(true);
+        setAdminError(formatFirebaseErrorMessage(err));
+      } finally {
+        if (active) setAdminSigningIn(false);
+      }
+    };
+    void finishRedirectLogin();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleLogoSecretTap = () => {
     const now = Date.now();
@@ -156,32 +211,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
     setAdminError('');
     setAdminSigningIn(true);
     try {
-      const { idToken } = await signInConnectedAdminWithGoogle();
-      const res = await fetch('/api/auth/firebase-admin', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
-      });
-      const data = await readJsonSafely(res);
-      if (res.status === 429) {
-        const waitSec = Math.max(5, Number(data.retryAfterSec || 60));
-        throw new Error(
-          typeof data.detail === 'string'
-            ? data.detail
-            : `অতিরিক্ত প্রচেষ্টা শনাক্ত হয়েছে। ${waitSec} সেকেন্ড পর আবার চেষ্টা করুন।`
-        );
+      const result = await signInConnectedAdminWithGoogle();
+      if (result.redirecting) {
+        return;
       }
-      if (!res.ok) {
-        throw new Error(
-          typeof data.detail === 'string' ? data.detail : 'অ্যাডমিন যাচাই ব্যর্থ হয়েছে।'
-        );
-      }
-      if (typeof data.token !== 'string' || !data.user) {
-        throw new Error('সার্ভার থেকে সঠিক অ্যাডমিন সেশন পাওয়া যায়নি।');
-      }
-      setAdminModalOpen(false);
-      onAuthenticated(data.token, data.user as AuthUser);
+      await exchangeFirebaseAdminToken(result.idToken);
     } catch (err) {
       setAdminError(formatFirebaseErrorMessage(err));
     } finally {

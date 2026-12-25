@@ -1,10 +1,11 @@
 name = "trick-a4if-html5-tutor"
 compatibility_date = "2025-12-01"
-pages_build_output_dir = "dist"
+
+[assets]
+directory = "./dist"
+not_found_handling = "single-page-application"
 
 [vars]
-# Set API_BACKEND_URL in Cloudflare Pages Dashboard -> Settings -> Environment Variables
-# Example: API_BACKEND_URL = "https://your-project.vercel.app"
 VITE_ALLOWED_ADMIN_EMAIL = "abishek.sharma.official@gmail.com"
 VITE_FIREBASE_API_KEY = "AIzaSyAhs9SDDO0bHh2eF6h-n924tkfd-RibdgI"
 VITE_FIREBASE_AUTH_DOMAIN = "plexiform-motif-jl37k.firebaseapp.com"

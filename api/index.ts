@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { getExpressApp } from '../server';
+import { getExpressApp } from '../server.js';
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   try {
@@ -13,7 +13,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.end(
         JSON.stringify({
-          detail: 'সার্ভারের অভ্যন্তরীণ সমস্যা হয়েছে।',
+          detail: 'সার্ভারের অভ্যন্তরীণ সমস্যা হয়েছে।',
           code: 'SERVERLESS_INIT_FAILED',
           error: process.env.NODE_ENV === 'production' ? undefined : message,
         })

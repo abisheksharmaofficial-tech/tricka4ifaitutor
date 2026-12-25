@@ -1,0 +1,5 @@
+{
+  "name": "TRICK A4IF CYBER TEAM · 3D Live HTML5 AI Tutor",
+  "description": "Commercial SaaS-grade 3D live voice HTML5 AI tutor in Bangla and multilingual auto-mirroring by TRICK A4IF CYBER TEAM (Founder: Arif), featuring TRICK A4IF Trigger, 12 HTML5 modules, multi-viseme lip-sync, hands-free voice, and multi-provider AI failover.",
+  "requestFramePermissions": ["microphone", "camera"]
+}

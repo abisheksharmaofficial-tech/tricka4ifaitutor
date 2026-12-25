@@ -1,0 +1,25 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+*.local
+.env*
+!.env.example
+
+# Runtime secrets, user accounts, API keys & local persistence (never push to GitHub)
+.session_secret
+api_config.json
+auth_store.json
+lesson_progress.json
+leaderboard.json
+student_progress/
+uploads/
+saved_lessons/
+
+# Platform & build caches
+.vercel/
+.wrangler/
+.firebase/
+__pycache__/

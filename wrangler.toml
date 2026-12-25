@@ -1,0 +1,15 @@
+name = "trick-a4if-html5-tutor"
+compatibility_date = "2025-12-01"
+pages_build_output_dir = "dist"
+
+[vars]
+# Set API_BACKEND_URL in Cloudflare Pages Dashboard -> Settings -> Environment Variables
+# Example: API_BACKEND_URL = "https://your-project.vercel.app"
+VITE_ALLOWED_ADMIN_EMAIL = "abishek.sharma.official@gmail.com"
+VITE_FIREBASE_API_KEY = "AIzaSyAhs9SDDO0bHh2eF6h-n924tkfd-RibdgI"
+VITE_FIREBASE_AUTH_DOMAIN = "plexiform-motif-jl37k.firebaseapp.com"
+VITE_FIREBASE_PROJECT_ID = "plexiform-motif-jl37k"
+VITE_FIREBASE_STORAGE_BUCKET = "plexiform-motif-jl37k.firebasestorage.app"
+VITE_FIREBASE_MESSAGING_SENDER_ID = "624343500780"
+VITE_FIREBASE_APP_ID = "1:624343500780:web:c4b01ec56d3569983a62c9"
+VITE_FIREBASE_DATABASE_ID = "ai-studio-afsanaprov23dliv-a19561c2-8d58-45fa-87f6-bcc2c0607a21"

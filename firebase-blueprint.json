@@ -1,0 +1,87 @@
+{
+  "entities": {
+    "AdminAccount": {
+      "title": "AdminAccount",
+      "description": "Connected Firebase admin identity record locked to the authorized owner email.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "GlobalModelConfig": {
+      "title": "GlobalModelConfig",
+      "description": "Metadata and lock state for the admin-uploaded 3D tutor avatar model shared with all students.",
+      "type": "object",
+      "properties": {
+        "hasModel": {
+          "type": "boolean"
+        },
+        "filename": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "sizeBytes": {
+          "type": "number"
+        },
+        "locked": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "number"
+        },
+        "updatedBy": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "hasModel",
+        "filename",
+        "mimeType",
+        "sizeBytes",
+        "locked",
+        "version",
+        "updatedBy",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminAccount" },
+      "description": "Authorized Firebase admin identity document keyed by Firebase Auth UID."
+    },
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/GlobalModelConfig" },
+      "description": "Global 3D tutor model metadata and lock state managed exclusively by the verified admin."
+    }
+  }
+}

@@ -1,0 +1,116 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny all paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'abishek.sharma.official@gmail.com';
+    }
+
+    function isValidAdminDoc(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.uid.size() >= 4
+        && data.uid.size() <= 128
+        && data.email is string
+        && data.email == 'abishek.sharma.official@gmail.com'
+        && data.email.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGlobalModelDoc(data) {
+      return data.keys().hasAll(['hasModel', 'filename', 'mimeType', 'sizeBytes', 'locked', 'version', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['hasModel', 'filename', 'mimeType', 'sizeBytes', 'locked', 'version', 'updatedBy', 'updatedAt'])
+        && data.hasModel is bool
+        && data.filename is string
+        && data.filename.size() <= 128
+        && data.mimeType is string
+        && data.mimeType.size() <= 64
+        && data.sizeBytes is number
+        && data.sizeBytes >= 0
+        && data.sizeBytes <= 52428800
+        && data.locked is bool
+        && data.version is number
+        && data.version >= 0
+        && data.updatedBy is string
+        && data.updatedBy == 'abishek.sharma.official@gmail.com'
+        && data.updatedBy.size() <= 120
+        && data.updatedAt is timestamp;
+    }
+
+    match /admins/{adminId} {
+      allow get: if isBootstrappedAdmin() && isValidId(adminId) && adminId == request.auth.uid;
+      allow list: if false;
+      allow create: if isBootstrappedAdmin()
+        && isValidId(adminId)
+        && adminId == request.auth.uid
+        && isValidAdminDoc(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isBootstrappedAdmin()
+        && isValidId(adminId)
+        && adminId == request.auth.uid
+        && isValidAdminDoc(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /app_config/{configId} {
+      allow get: if isBootstrappedAdmin() && isValidId(configId) && configId == 'global_model';
+      allow list: if false;
+      allow create: if isBootstrappedAdmin()
+        && isValidId(configId)
+        && configId == 'global_model'
+        && isValidGlobalModelDoc(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isBootstrappedAdmin()
+        && isValidId(configId)
+        && configId == 'global_model'
+        && isValidGlobalModelDoc(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'hasModel',
+          'filename',
+          'mimeType',
+          'sizeBytes',
+          'locked',
+          'version',
+          'updatedBy',
+          'updatedAt'
+        ])
+        && incoming().updatedAt == request.time;
+      allow delete: if isBootstrappedAdmin() && isValidId(configId) && configId == 'global_model';
+    }
+
+    match /test/connection {
+      allow get: if isBootstrappedAdmin();
+      allow list, write: if false;
+    }
+  }
+}

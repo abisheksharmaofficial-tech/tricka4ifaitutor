@@ -14,6 +14,7 @@ import {
   Unlock,
   Square,
 } from 'lucide-react';
+import { getApiUrl } from '../utils/apiBase';
 import type {
   CharacterId,
   GlobalModelMeta,
@@ -22,6 +23,18 @@ import type {
   TutorMode,
   VoiceState,
 } from '../types';
+
+function getAvatarAuthHeaders(): Record<string, string> {
+  try {
+    const tok = window.sessionStorage.getItem('tricka4if_auth_token') || '';
+    if (tok && tok !== '__cookie__') {
+      return { Authorization: `Bearer ${tok}` };
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return {};
+}
 
 interface AvatarStageProps {
   mode: TutorMode;
@@ -607,6 +620,10 @@ export const AvatarStage: React.FC<AvatarStageProps> = ({
 
     const loader = new GLTFLoader();
     loader.setWithCredentials(true);
+    const avatarHdrs = getAvatarAuthHeaders();
+    if (Object.keys(avatarHdrs).length > 0) {
+      loader.setRequestHeader(avatarHdrs);
+    }
     let bounceVelocity = 0;
     let bounceOffset = 0;
     let touchEnergy = 0;
@@ -868,8 +885,12 @@ export const AvatarStage: React.FC<AvatarStageProps> = ({
 
     const loadFromUrl = (url: string, label: string, defaultYaw = 0) =>
       new Promise<void>((resolve, reject) => {
+        const hdrs = getAvatarAuthHeaders();
+        if (Object.keys(hdrs).length > 0) {
+          loader.setRequestHeader(hdrs);
+        }
         loader.load(
-          url,
+          getApiUrl(url),
           (gltf) => {
             mountGltf(gltf, label, defaultYaw);
             resolve();
@@ -927,7 +948,10 @@ export const AvatarStage: React.FC<AvatarStageProps> = ({
     // Priority: 1. Admin Global 3D Model -> 2. Root /model.glb -> 3. Built-in Procedural 3D TRICK A4IF Mentor
     (async () => {
       try {
-        const metaRes = await fetch('/api/model/meta', { credentials: 'include' });
+        const metaRes = await fetch('/api/model/meta', {
+          credentials: 'include',
+          headers: getAvatarAuthHeaders(),
+        });
         if (metaRes.ok) {
           const raw = (await metaRes.json()) as { meta?: GlobalModelMeta } & Partial<GlobalModelMeta>;
           const meta = (raw?.meta ?? raw) as GlobalModelMeta;
@@ -944,7 +968,10 @@ export const AvatarStage: React.FC<AvatarStageProps> = ({
       }
 
       try {
-        const info = (await fetch('/api/model-check', { credentials: 'include' }).then((r) =>
+        const info = (await fetch('/api/model-check', {
+          credentials: 'include',
+          headers: getAvatarAuthHeaders(),
+        }).then((r) =>
           r.json()
         )) as { exists?: boolean; url?: string };
         if (disposed) return;

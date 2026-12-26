@@ -37,20 +37,32 @@
         },
         "filename": {
           "type": "string",
-          "maxLength": 128
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9._\\- ()]{0,128}$"
         },
         "mimeType": {
           "type": "string",
-          "maxLength": 64
+          "maxLength": 64,
+          "enum": ["model/gltf-binary", "model/gltf+json", "application/octet-stream"]
         },
         "sizeBytes": {
-          "type": "number"
+          "type": "number",
+          "minimum": 0,
+          "maximum": 52428800
         },
         "locked": {
           "type": "boolean"
         },
         "version": {
-          "type": "number"
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
         "updatedBy": {
           "type": "string",
@@ -69,6 +81,7 @@
         "sizeBytes",
         "locked",
         "version",
+        "ownerUid",
         "updatedBy",
         "updatedAt"
       ]

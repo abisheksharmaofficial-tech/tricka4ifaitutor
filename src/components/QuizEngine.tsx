@@ -81,7 +81,7 @@ export const QuizEngine: React.FC<QuizEngineProps> = ({
   );
 
   const myRankIndex = useMemo(
-    () => leaderboard.findIndex((entry) => entry.studentId === studentId),
+    () => leaderboard.findIndex((entry) => Boolean(entry.isSelf) || entry.studentId === studentId),
     [leaderboard, studentId]
   );
   const myEntry = myRankIndex >= 0 ? leaderboard[myRankIndex] : null;
@@ -497,7 +497,7 @@ export const QuizEngine: React.FC<QuizEngineProps> = ({
                   <tbody className="divide-y divide-white/[0.05]">
                     {leaderboard.map((entry, idx) => {
                       const rank = idx + 1;
-                      const isSelf = entry.studentId === studentId;
+                      const isSelf = Boolean(entry.isSelf) || entry.studentId === studentId;
                       const isRecent =
                         Date.now() - new Date(entry.lastActiveAt).getTime() < 5 * 60 * 1000;
                       const rankColor =
@@ -511,7 +511,7 @@ export const QuizEngine: React.FC<QuizEngineProps> = ({
 
                       return (
                         <tr
-                          key={entry.studentId}
+                          key={isSelf ? entry.studentId : `peer-${idx}-${entry.studentId}`}
                           className={
                             isSelf
                               ? 'bg-emerald-500/[0.08] text-slate-100'

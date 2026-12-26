@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   AlertCircle,
   Eye,
@@ -7,7 +7,6 @@ import {
   Lock,
   Mail,
   ShieldCheck,
-  Sparkles,
   X,
 } from 'lucide-react';
 import type { AuthUser } from '../types';
@@ -15,7 +14,6 @@ import {
   completeAdminRedirectSignIn,
   signInConnectedAdminWithGoogle,
 } from '../firebase';
-import { TrickA4ifLogo } from './TrickA4ifLogo';
 
 interface LoginScreenProps {
   authNotice?: string;
@@ -41,37 +39,7 @@ function getOrCreateDeviceId(): string {
   }
 }
 
-async function readJsonSafely(res: Response): Promise<Record<string, unknown>> {
-  const text = await res.text();
-  if (!text) return {};
-  try {
-    const parsed: unknown = JSON.parse(text);
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
-  } catch {
-    throw new Error(
-      res.status >= 500
-        ? `সার্ভার এরর (${res.status}): অনুগ্রহ করে Vercel Runtime Logs চেক করুন।`
-        : text.slice(0, 140) || `অপ্রত্যাশিত রেসপন্স (${res.status})`
-    );
-  }
-}
-
-function formatFirebaseErrorMessage(err: unknown): string {
-  const rawMessage = err instanceof Error ? err.message : 'গুগল সাইন-ইন সম্পন্ন করা যায়নি।';
-  if (rawMessage.includes('auth/popup-blocked')) {
-    return 'ব্রাউজার গুগল সাইন-ইন পপআপ ব্লক করেছে। Address bar থেকে Pop-ups Allow করুন এবং ad-blocker সাময়িক বন্ধ রেখে আবার চেষ্টা করুন।';
-  }
-  if (rawMessage.includes('auth/popup-closed-by-user')) {
-    return 'সাইন-ইন পপআপটি বন্ধ করে দেওয়া হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।';
-  }
-  if (rawMessage.includes('auth/unauthorized-domain')) {
-    return 'এই ডোমেইনটি Firebase Authorized domains লিস্টে নেই। Firebase Console-এ ডোমেইনটি যোগ করুন।';
-  }
-  return rawMessage;
-}
-
-const UNSAFE_LOGIN_INPUT_RE =
-  /(?:<script\b|javascript:|__proto__|\$ne\b|\$where\b|'\s*or\s+['"\d]+=['"\d]+|\0)/i;
+const UNSAFE_LOGIN_INPUT_RE = /(?:<script\b|javascript:|__proto__|\$ne\b|\$where\b|'\s*or\s+['"\d]+=['"\d]+|\0)/i;
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenticated }) => {
   const [email, setEmail] = useState('');
@@ -88,7 +56,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
   const [adminSigningIn, setAdminSigningIn] = useState(false);
   const [adminError, setAdminError] = useState('');
 
-  useEffect(() => {
+  React.useEffect(() => {
     if (lockoutSec <= 0) return;
     const timer = window.setInterval(() => {
       setLockoutSec((prev) => (prev <= 1 ? 0 : prev - 1));
@@ -96,57 +64,43 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
     return () => window.clearInterval(timer);
   }, [lockoutSec]);
 
-  const exchangeFirebaseAdminToken = async (idToken: string) => {
-    const res = await fetch('/api/auth/firebase-admin', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken }),
-    });
-    const data = await readJsonSafely(res);
-    if (res.status === 429) {
-      const waitSec = Math.max(5, Number(data.retryAfterSec || 60));
-      throw new Error(
-        typeof data.detail === 'string'
-          ? data.detail
-          : `অতিরিক্ত প্রচেষ্টা শনাক্ত হয়েছে। ${waitSec} সেকেন্ড পর আবার চেষ্টা করুন।`
-      );
-    }
-    if (!res.ok) {
-      throw new Error(
-        typeof data.detail === 'string' ? data.detail : 'অ্যাডমিন যাচাই ব্যর্থ হয়েছে।'
-      );
-    }
-    if (typeof data.token !== 'string' || !data.user) {
-      throw new Error('সার্ভার থেকে সঠিক অ্যাডমিন সেশন পাওয়া যায়নি।');
-    }
-    setAdminModalOpen(false);
-    onAuthenticated(data.token, data.user as AuthUser);
-  };
-
-  useEffect(() => {
+  React.useEffect(() => {
     let active = true;
-    const finishRedirectLogin = async () => {
-      try {
-        const result = await completeAdminRedirectSignIn();
-        if (!active || !result) return;
+    completeAdminRedirectSignIn()
+      .then(async (redirectResult) => {
+        if (!active || !redirectResult?.idToken) return;
         setAdminModalOpen(true);
         setAdminSigningIn(true);
         setAdminError('');
-        await exchangeFirebaseAdminToken(result.idToken);
-      } catch (err) {
+        const res = await fetch('/api/auth/firebase-admin', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Firebase-Id-Token': redirectResult.idToken,
+          },
+          body: JSON.stringify({ idToken: redirectResult.idToken }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!active) return;
+        if (!res.ok) {
+          throw new Error(data.detail || 'অ্যাডমিন যাচাই ব্যর্থ হয়েছে।');
+        }
+        setAdminModalOpen(false);
+        onAuthenticated(data.token, data.user);
+      })
+      .catch((err) => {
         if (!active) return;
         setAdminModalOpen(true);
-        setAdminError(formatFirebaseErrorMessage(err));
-      } finally {
+        setAdminError(err instanceof Error ? err.message : 'গুগল সাইন-ইন সম্পন্ন করা যায়নি।');
+      })
+      .finally(() => {
         if (active) setAdminSigningIn(false);
-      }
-    };
-    void finishRedirectLogin();
+      });
     return () => {
       active = false;
     };
-  }, []);
+  }, [onAuthenticated]);
 
   const handleLogoSecretTap = () => {
     const now = Date.now();
@@ -183,23 +137,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: cleanEmail, password, deviceId }),
       });
-      const data = await readJsonSafely(res);
+      const data = await res.json();
       if (res.status === 429) {
         const waitSec = Math.max(5, Number(data.retryAfterSec || 60));
         setLockoutSec(waitSec);
-        throw new Error(
-          typeof data.detail === 'string'
-            ? data.detail
-            : `অতিরিক্ত চেষ্টা করা হয়েছে। ${waitSec} সেকেন্ড পর আবার চেষ্টা করুন।`
-        );
+        throw new Error(data.detail || `অতিরিক্ত চেষ্টা করা হয়েছে। ${waitSec} সেকেন্ড পর আবার চেষ্টা করুন।`);
       }
       if (!res.ok) {
-        throw new Error(typeof data.detail === 'string' ? data.detail : 'লগইন ব্যর্থ হয়েছে।');
+        throw new Error(data.detail || 'লগইন ব্যর্থ হয়েছে।');
       }
-      if (typeof data.token !== 'string' || !data.user) {
-        throw new Error('সার্ভার থেকে সঠিক লগইন ডেটা পাওয়া যায়নি।');
-      }
-      onAuthenticated(data.token, data.user as AuthUser);
+      onAuthenticated(data.token, data.user);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'লগইন করা যায়নি।');
     } finally {
@@ -211,13 +158,30 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
     setAdminError('');
     setAdminSigningIn(true);
     try {
-      const result = await signInConnectedAdminWithGoogle();
-      if (result.redirecting) {
-        return;
+      const { idToken } = await signInConnectedAdminWithGoogle();
+      const res = await fetch('/api/auth/firebase-admin', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Firebase-Id-Token': idToken,
+        },
+        body: JSON.stringify({ idToken }),
+      });
+      const data = await res.json();
+      if (res.status === 429) {
+        const waitSec = Math.max(5, Number(data.retryAfterSec || 60));
+        throw new Error(data.detail || `অতিরিক্ত প্রচেষ্টা শনাক্ত হয়েছে। ${waitSec} সেকেন্ড পর আবার চেষ্টা করুন।`);
       }
-      await exchangeFirebaseAdminToken(result.idToken);
+      if (!res.ok) {
+        throw new Error(data.detail || 'অ্যাডমিন যাচাই ব্যর্থ হয়েছে।');
+      }
+      setAdminModalOpen(false);
+      onAuthenticated(data.token, data.user);
     } catch (err) {
-      setAdminError(formatFirebaseErrorMessage(err));
+      setAdminError(
+        err instanceof Error ? err.message : 'গুগল সাইন-ইন সম্পন্ন করা যায়নি।'
+      );
     } finally {
       setAdminSigningIn(false);
     }
@@ -231,14 +195,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
 
         <div className="glass-panel relative overflow-hidden rounded-3xl border border-white/[0.12] bg-[#080D18]/95 p-6 shadow-2xl sm:p-8">
           <div className="mb-6 flex flex-col items-center text-center">
-            <div className="mb-3">
-              <TrickA4ifLogo size="lg" onClick={handleLogoSecretTap} />
-            </div>
-            <div className="inline-flex items-center gap-1.5 font-mono-tabular text-[11px] font-semibold tracking-wider text-emerald-300">
-              <Sparkles className="h-3 w-3" />
-              <span>TRICK A4IF CYBER TEAM</span>
-            </div>
-            <h1 className="mt-3 font-display text-xl font-bold tracking-tight text-slate-50 sm:text-2xl">
+            <button
+              type="button"
+              onClick={handleLogoSecretTap}
+              className="select-none cursor-pointer rounded-lg px-2 py-1 font-mono-tabular text-xs font-bold tracking-wider text-emerald-300 transition hover:text-emerald-200 focus:outline-none"
+            >
+              TRICK A4IF CYBER TEAM
+            </button>
+            <h1 className="mt-2 font-display text-xl font-bold tracking-tight text-slate-50 sm:text-2xl">
               শিক্ষার্থী স্টুডিও লগইন
             </h1>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
@@ -304,11 +268,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
               disabled={submitting || lockoutSec > 0}
               className="btn-glossy btn-primary-neon flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 py-3 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
             >
-              {submitting ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Lock className="h-4 w-4" />
-              )}
+              {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
               <span>
                 {lockoutSec > 0
                   ? `অপেক্ষা করুন (${lockoutSec}s)`
@@ -337,16 +297,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
             className="w-full max-w-sm overflow-hidden rounded-3xl border border-indigo-500/35 bg-[#090E1B] p-6 shadow-2xl"
           >
             <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <TrickA4ifLogo size="md" />
-                <div>
-                  <h2 className="font-display text-sm font-bold text-slate-100">
-                    অ্যাডমিন প্যানেল প্রবেশ
-                  </h2>
-                  <p className="text-[11px] text-slate-400">
-                    ফায়ারবেস সংযুক্ত ডাইরেক্ট গুগল সাইন-ইন
-                  </p>
-                </div>
+              <div>
+                <h2 className="font-display text-sm font-bold text-slate-100">
+                  অ্যাডমিন প্যানেল প্রবেশ
+                </h2>
+                <p className="text-[11px] text-slate-400">
+                  ফায়ারবেস সংযুক্ত ডাইরেক্ট গুগল সাইন-ইন
+                </p>
               </div>
               <button
                 type="button"
@@ -383,28 +340,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
               {adminSigningIn ? (
                 <Loader2 className="h-4 w-4 animate-spin text-slate-900" />
               ) : (
-                <svg className="h-4 w-4" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    fill="#EA4335"
-                    d="M12 5c1.6 0 3 .6 4.1 1.6l3.1-3.1C17.3 1.7 14.8 1 12 1 7.4 1 3.5 3.6 1.6 7.4l3.7 2.8C6.2 7.2 8.9 5 12 5z"
-                  />
-                  <path
-                    fill="#4285F4"
-                    d="M23.5 12.3c0-.8-.1-1.6-.2-2.3H12v4.5h6.5c-.3 1.5-1.1 2.7-2.4 3.5l3.7 2.9c2.2-2 3.7-5 3.7-8.6z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.3 14.8c-.2-.7-.4-1.5-.4-2.3s.1-1.6.4-2.3L1.6 7.4C.6 9.4 0 11.6 0 14s.6 4.6 1.6 6.6l3.7-2.8z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 24c3.2 0 6-1.1 8-2.9l-3.7-2.9c-1.1.7-2.5 1.2-4.3 1.2-3.1 0-5.8-2.1-6.7-5l-3.7 2.8C3.5 21.4 7.4 24 12 24z"
-                  />
-                </svg>
+                <ShieldCheck className="h-4 w-4 text-slate-800" />
               )}
-              <span>
-                {adminSigningIn ? 'ফায়ারবেস যাচাই হচ্ছে...' : 'Google দিয়ে সরাসরি সাইন ইন করুন'}
-              </span>
+              <span>{adminSigningIn ? 'ফায়ারবেস যাচাই হচ্ছে...' : 'Google দিয়ে সরাসরি সাইন ইন করুন'}</span>
             </button>
           </div>
         </div>

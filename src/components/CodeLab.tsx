@@ -170,12 +170,18 @@ interface LabConsoleEntry {
 
 const CONSOLE_BRIDGE_SCRIPT = `<script>(function(){function send(lvl,args){try{var txt=Array.prototype.slice.call(args).map(function(a){if(typeof a==='string')return a;try{return JSON.stringify(a);}catch(e){return String(a);}}).join(' ');window.parent.postMessage({source:'tricka4if-lab-console',level:lvl,text:txt.slice(0,800)},'*');}catch(e){}}var oLog=console.log,oWarn=console.warn,oErr=console.error;console.log=function(){send('log',arguments);if(oLog)oLog.apply(console,arguments);};console.warn=function(){send('warn',arguments);if(oWarn)oWarn.apply(console,arguments);};console.error=function(){send('error',arguments);if(oErr)oErr.apply(console,arguments);};window.addEventListener('error',function(ev){send('error',[ev.message||'Runtime error']);});window.addEventListener('unhandledrejection',function(ev){send('error',['Promise rejected:',ev.reason]);});})();</script>`;
 
+const PREVIEW_SANDBOX_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: https: blob:; media-src data: https: blob:; font-src data: https:; connect-src 'none'; form-action 'none';" />`;
+
 function injectConsoleBridge(html: string): string {
-  const source = String(html || '');
+  const source = String(html || '').replace(
+    /<meta[^>]*http-equiv\s*=\s*["']?Content-Security-Policy["']?[^>]*>/gi,
+    ''
+  );
+  const injectedHead = `${PREVIEW_SANDBOX_CSP}\n${CONSOLE_BRIDGE_SCRIPT}`;
   if (/<head[^>]*>/i.test(source)) {
-    return source.replace(/<head[^>]*>/i, (m) => `${m}\n${CONSOLE_BRIDGE_SCRIPT}`);
+    return source.replace(/<head[^>]*>/i, (m) => `${m}\n${injectedHead}`);
   }
-  return `${CONSOLE_BRIDGE_SCRIPT}\n${source}`;
+  return `${injectedHead}\n${source}`;
 }
 
 export const CodeLab: React.FC<CodeLabProps> = ({
@@ -236,12 +242,13 @@ export const CodeLab: React.FC<CodeLabProps> = ({
     const handleMessage = (ev: MessageEvent) => {
       if (ev.source !== previewIframeRef.current?.contentWindow) return;
       const payload = ev.data as { source?: string; level?: string; text?: string } | null;
-      if (!payload || payload.source !== 'tricka4if-lab-console') return;
+      if (!payload || payload.source !== 'tricka4if-lab-console' || typeof payload.text !== 'string') return;
       const level = payload.level === 'error' ? 'error' : payload.level === 'warn' ? 'warn' : 'log';
+      const cleanText = payload.text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').slice(0, 800);
       const entry: LabConsoleEntry = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         level,
-        text: String(payload.text || ''),
+        text: cleanText,
         timestamp: new Date().toLocaleTimeString('en-GB', { hour12: false }),
       };
       setConsoleLogs((prev) => [...prev.slice(-49), entry]);
@@ -809,6 +816,7 @@ export const CodeLab: React.FC<CodeLabProps> = ({
               ref={previewIframeRef}
               title="Code Lab Live Preview"
               sandbox="allow-scripts"
+              referrerPolicy="no-referrer"
               srcDoc={bridgedPreviewSrcDoc}
               className={`h-full border-0 bg-white transition-all duration-200 ${previewWidthClass}`}
             />

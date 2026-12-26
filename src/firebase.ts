@@ -15,6 +15,7 @@ import {
   getFirestore,
   serverTimestamp,
   setDoc,
+  updateDoc,
 } from 'firebase/firestore';
 import bundledFirebaseConfig from '../firebase-applet-config.json';
 
@@ -137,37 +138,7 @@ export interface GlobalModelFirestoreMeta {
   version: number;
 }
 
-export interface AdminSignInResult {
-  idToken: string;
-  email: string;
-  uid: string;
-  redirecting?: false;
-}
-
-export interface AdminRedirectPendingResult {
-  redirecting: true;
-}
-
-function createAdminGoogleProvider(): GoogleAuthProvider {
-  const provider = new GoogleAuthProvider();
-  provider.setCustomParameters({
-    login_hint: ALLOWED_ADMIN_EMAIL,
-    prompt: 'select_account',
-  });
-  return provider;
-}
-
-async function finalizeConnectedAdminUser(user: User): Promise<AdminSignInResult> {
-  const email = String(user.email || '').trim().toLowerCase();
-
-  if (!user.emailVerified || email !== ALLOWED_ADMIN_EMAIL) {
-    await signOut(auth).catch(() => {});
-    throw new Error(
-      `অনুমোদিত নয়: শুধুমাত্র সংযুক্ত Firebase ইমেইল (${ALLOWED_ADMIN_EMAIL}) দিয়েই অ্যাডমিন প্যানেলে সাইন ইন করা যাবে।`
-    );
-  }
-
-  // Register/sync admin record in Firestore under strict rules
+async function syncAdminRecordNonBlocking(user: User): Promise<void> {
   const adminPath = `admins/${user.uid}`;
   try {
     const adminRef = doc(db, 'admins', user.uid);
@@ -180,63 +151,123 @@ async function finalizeConnectedAdminUser(user: User): Promise<AdminSignInResult
         updatedAt: serverTimestamp(),
       });
     } else {
-      await setDoc(
-        adminRef,
-        {
-          uid: user.uid,
-          email: ALLOWED_ADMIN_EMAIL,
-          createdAt: snap.data()?.createdAt || serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
+      await updateDoc(adminRef, {
+        email: ALLOWED_ADMIN_EMAIL,
+        updatedAt: serverTimestamp(),
+      });
     }
+    await testConnection();
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, adminPath);
+    try {
+      handleFirestoreError(err, OperationType.WRITE, adminPath);
+    } catch (wrapped) {
+      console.warn('Non-fatal Firestore admin sync skipped:', wrapped);
+    }
   }
-
-  await testConnection();
-  const idToken = await user.getIdToken(true);
-  return { idToken, email: ALLOWED_ADMIN_EMAIL, uid: user.uid, redirecting: false };
 }
 
-export async function signInConnectedAdminWithGoogle(): Promise<
-  AdminSignInResult | AdminRedirectPendingResult
-> {
-  const provider = createAdminGoogleProvider();
+async function finalizeAuthorizedAdminUser(user: User): Promise<{
+  idToken: string;
+  email: string;
+  uid: string;
+}> {
+  const email = String(user.email || '').trim().toLowerCase();
+  if (!user.emailVerified || email !== ALLOWED_ADMIN_EMAIL) {
+    await signOut(auth).catch(() => {});
+    throw new Error(
+      `অনুমোদিত নয়: শুধুমাত্র সংযুক্ত Firebase ইমেইল (${ALLOWED_ADMIN_EMAIL}) দিয়েই অ্যাডমিন প্যানেলে সাইন ইন করা যাবে।`
+    );
+  }
+  await syncAdminRecordNonBlocking(user);
+  const idToken = await user.getIdToken(true);
+  return { idToken, email: ALLOWED_ADMIN_EMAIL, uid: user.uid };
+}
 
+export async function completeAdminRedirectSignIn(): Promise<{
+  idToken: string;
+  email: string;
+  uid: string;
+} | null> {
   try {
-    const cred = await signInWithPopup(auth, provider);
-    return await finalizeConnectedAdminUser(cred.user);
+    const cred = await getRedirectResult(auth);
+    if (!cred?.user) return null;
+    return await finalizeAuthorizedAdminUser(cred.user);
   } catch (err) {
-    const code =
-      err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
-    const message = err instanceof Error ? err.message : '';
-    if (code === 'auth/popup-blocked' || message.includes('auth/popup-blocked')) {
-      await signInWithRedirect(auth, provider);
-      return { redirecting: true };
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/unauthorized-domain' && typeof window !== 'undefined') {
+      throw new Error(
+        `এই ডোমেইনটি (${window.location.hostname}) Firebase Authorized Domains-এ যুক্ত নেই। Firebase Console -> Authentication -> Settings -> Authorized domains-এ ডোমেইনটি যোগ করুন।`
+      );
     }
     throw err;
   }
 }
 
-export async function completeAdminRedirectSignIn(): Promise<AdminSignInResult | null> {
-  const cred = await getRedirectResult(auth);
-  if (!cred || !cred.user) return null;
-  return await finalizeConnectedAdminUser(cred.user);
+export async function getFreshAdminFirebaseIdToken(forceRefresh = false): Promise<string | null> {
+  try {
+    if (typeof auth.authStateReady === 'function') {
+      await auth.authStateReady();
+    }
+    const user = auth.currentUser;
+    if (!isAuthorizedConnectedAdmin(user)) return null;
+    return await user!.getIdToken(forceRefresh);
+  } catch {
+    return null;
+  }
+}
+
+export async function signInConnectedAdminWithGoogle(): Promise<{
+  idToken: string;
+  email: string;
+  uid: string;
+}> {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({
+    login_hint: ALLOWED_ADMIN_EMAIL,
+    prompt: 'select_account',
+  });
+
+  try {
+    const cred = await signInWithPopup(auth, provider);
+    return await finalizeAuthorizedAdminUser(cred.user);
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/popup-blocked' || code === 'auth/cancelled-popup-request') {
+      await signInWithRedirect(auth, provider);
+      throw new Error('পপআপ ব্লক থাকায় Google লগইন পেজে রিডাইরেক্ট করা হচ্ছে...');
+    }
+    if (code === 'auth/unauthorized-domain' && typeof window !== 'undefined') {
+      throw new Error(
+        `ডোমেইন অনুমোদিত নয় (${window.location.hostname}): Firebase Console -> Authentication -> Settings -> Authorized domains-এ আপনার Vercel/Cloudflare ডোমেইন যোগ করুন।`
+      );
+    }
+    throw err;
+  }
 }
 
 export async function syncGlobalModelToFirestore(meta: GlobalModelFirestoreMeta): Promise<void> {
-  if (!isAuthorizedConnectedAdmin(auth.currentUser)) return;
+  const currentUser = auth.currentUser;
+  if (!isAuthorizedConnectedAdmin(currentUser) || !currentUser) return;
   const path = 'app_config/global_model';
+  const safeMime = ['model/gltf-binary', 'model/gltf+json', 'application/octet-stream'].includes(
+    String(meta.mimeType || '')
+  )
+    ? String(meta.mimeType)
+    : 'model/gltf-binary';
+  const safeFilename = String(meta.filename || '')
+    .replace(/[^a-zA-Z0-9._\- ()]/g, '_')
+    .slice(0, 128);
+  const boundedSize = Math.min(52428800, Math.max(0, Number(meta.sizeBytes) || 0));
+  const boundedVersion = Math.min(1000000, Math.max(0, Number(meta.version) || 0));
   try {
     await setDoc(doc(db, 'app_config', 'global_model'), {
       hasModel: Boolean(meta.hasModel),
-      filename: String(meta.filename || '').slice(0, 128),
-      mimeType: String(meta.mimeType || 'model/gltf-binary').slice(0, 64),
-      sizeBytes: Math.max(0, Number(meta.sizeBytes) || 0),
+      filename: safeFilename,
+      mimeType: safeMime,
+      sizeBytes: boundedSize,
       locked: Boolean(meta.locked),
-      version: Math.max(0, Number(meta.version) || 0),
+      version: boundedVersion,
+      ownerUid: currentUser.uid,
       updatedBy: ALLOWED_ADMIN_EMAIL,
       updatedAt: serverTimestamp(),
     });

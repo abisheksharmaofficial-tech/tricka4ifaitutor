@@ -9,7 +9,6 @@ import {
   Mic,
   MicOff,
   Send,
-  RotateCcw,
   Clock,
   Globe,
   Bell,
@@ -52,7 +51,7 @@ import {
   SlidersHorizontal,
   ListChecks,
 } from 'lucide-react';
-import { getApiUrl, unlockBrowserAudioGesture } from './utils/apiBase';
+import { unlockBrowserAudioGesture } from './utils/apiBase';
 import { AvatarStage } from './components/AvatarStage';
 import { LoginScreen } from './components/LoginScreen';
 import { AdminDashboard } from './components/AdminDashboard';
@@ -66,8 +65,7 @@ import { ApiSettingsModal } from './components/ApiSettingsModal';
 import { ClassSetupModal, type ClassSetupTab } from './components/ClassSetupModal';
 import { LiveCameraPanel } from './components/LiveCameraPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { TrickA4ifLogo } from './components/TrickA4ifLogo';
-import { signOutFirebaseAdmin } from './firebase';
+import { getFreshAdminFirebaseIdToken, signOutFirebaseAdmin } from './firebase';
 import { HTML5_MODULES, MODULE_CATEGORIES, WEEKDAY_LABELS } from './data/modules';
 import { MASTER_BRAIN_PRESETS, getMasterBrainPreset } from './data/brainPresets';
 import { CLASS_PHASES, buildDefaultCurriculum } from './data/subjects';
@@ -82,7 +80,6 @@ import type {
   ClassCurriculum,
   ClassPhase,
   ClassSubjectId,
-  ClassTopicItem,
   GlobalModelMeta,
   GroundSource,
   Html5Module,
@@ -331,6 +328,19 @@ const DEFAULT_NOTEPAD_HTML = `<!DOCTYPE html>
   <p>এখানে লাইভ HTML5 কোড লিখুন বা টিউটরকে প্র্যাকটিস কোড ও গ্রাফ বানাতে বলুন।</p>
 </body>
 </html>`;
+
+const NOTEPAD_SANDBOX_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: https: blob:; media-src data: https: blob:; font-src data: https:; connect-src 'none'; form-action 'none';" />`;
+
+function wrapSandboxedPreviewHtml(rawHtml: string): string {
+  const stripped = String(rawHtml || '').replace(
+    /<meta[^>]*http-equiv\s*=\s*["']?Content-Security-Policy["']?[^>]*>/gi,
+    ''
+  );
+  if (/<head[^>]*>/i.test(stripped)) {
+    return stripped.replace(/<head[^>]*>/i, (m) => `${m}\n${NOTEPAD_SANDBOX_CSP}`);
+  }
+  return `${NOTEPAD_SANDBOX_CSP}\n${stripped}`;
+}
 
 function safeExternalHref(rawUrl: string): string | null {
   try {
@@ -2663,30 +2673,22 @@ function UserWorkspace({
         }
       });
 
-    // Real-time authenticated leaderboard stream (SSE)
-    let leaderboardStream: EventSource | null = null;
-    if (typeof window.EventSource !== 'undefined') {
-      leaderboardStream = new window.EventSource(getApiUrl('/api/leaderboard/stream'), {
-        withCredentials: true,
-      });
-      leaderboardStream.addEventListener('leaderboard', (ev) => {
-        if (!mounted) return;
-        try {
-          const parsed = JSON.parse((ev as MessageEvent<string>).data) as {
-            entries?: LeaderboardEntry[];
-          };
-          if (Array.isArray(parsed?.entries)) {
-            setLeaderboard(parsed.entries);
+    // Clean authenticated leaderboard refresh (avoids SSE timeout on Vercel serverless & sends Bearer headers)
+    const leaderboardTimer = window.setInterval(() => {
+      if (!mounted || document.visibilityState !== 'visible') return;
+      fetch('/api/leaderboard', { credentials: 'include', headers: getStudentHeaders() })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((lbData) => {
+          if (mounted && Array.isArray(lbData?.entries)) {
+            setLeaderboard(lbData.entries);
           }
-        } catch {
-          // Ignore malformed frame
-        }
-      });
-    }
+        })
+        .catch(() => {});
+    }, 15000);
 
     return () => {
       mounted = false;
-      leaderboardStream?.close();
+      window.clearInterval(leaderboardTimer);
       stopSpeaking();
       pauseRecognition();
     };
@@ -3315,14 +3317,11 @@ function UserWorkspace({
       >
         {/* Brand Header + Live XP Badge */}
         <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] px-5 py-4">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <TrickA4ifLogo size="sm" />
-            <div className="min-w-0">
-              <div className="truncate font-display text-sm font-bold tracking-tight text-slate-50">
-                TRICK A4IF CYBER TEAM
-              </div>
-              <div className="truncate text-[11px] text-slate-400">3D Live AI Studio</div>
+          <div className="min-w-0">
+            <div className="truncate font-display text-sm font-bold tracking-tight text-slate-50">
+              TRICK A4IF CYBER TEAM
             </div>
+            <div className="truncate text-[11px] text-slate-400">3D Live HTML5 Studio</div>
           </div>
 
           <div className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1 font-mono-tabular text-[11px] font-bold text-emerald-300 whitespace-nowrap">
@@ -4252,15 +4251,15 @@ function UserWorkspace({
               {/* Classroom Top Telemetry, Chat Logo Fullscreen Switch & Organized Dropdowns */}
               <div className="relative z-20 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#0B101C]/85 px-3 py-2 sm:flex-nowrap sm:px-5 sm:py-2.5">
                 <div className="flex min-w-0 flex-1 items-center gap-2">
-                  {/* Click Chat Logo to hide entire Chat & expand 3D Stage Fullscreen */}
+                  {/* Hide Chat & expand 3D Stage Fullscreen */}
                   <button
                     type="button"
                     onClick={() => setChatHidden(true)}
                     title="চ্যাট লুকিয়ে 3D মডেল ফুলস্ক্রিন করুন"
-                    className="btn-glossy inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-[#080E1B] px-2 text-[11px] font-bold text-emerald-200 hover:border-emerald-400/60 hover:bg-emerald-500/15"
+                    className="btn-glossy inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-[#080E1B] px-2.5 text-[11px] font-bold text-emerald-200 hover:border-emerald-400/60 hover:bg-emerald-500/15"
                   >
-                    <TrickA4ifLogo size="sm" />
-                    <EyeOff className="h-3 w-3 text-slate-400" />
+                    <EyeOff className="h-3.5 w-3.5 text-emerald-300" />
+                    <span className="hidden sm:inline">চ্যাট লুকান</span>
                   </button>
 
                   <button
@@ -4912,7 +4911,8 @@ function UserWorkspace({
                         <iframe
                           title="Live Notepad HTML Preview and Graph"
                           sandbox="allow-scripts"
-                          srcDoc={notepadDraft}
+                          referrerPolicy="no-referrer"
+                          srcDoc={wrapSandboxedPreviewHtml(notepadDraft)}
                           className="h-[136px] w-full border-0 bg-white"
                         />
                       </div>
@@ -5892,9 +5892,32 @@ function UserWorkspace({
   );
 }
 
+const AUTH_TOKEN_STORAGE_KEY = 'tricka4if_auth_token';
+
+function readStoredAuthToken(): string {
+  try {
+    const val = window.sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY) || '';
+    return val && val !== '__cookie__' ? val : '';
+  } catch {
+    return '';
+  }
+}
+
+function saveStoredAuthToken(token: string): void {
+  try {
+    if (!token || token === '__cookie__') {
+      window.sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    } else {
+      window.sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    }
+  } catch {
+    // Ignore storage access restriction
+  }
+}
+
 function AppShell() {
   const [authStatusLoading, setAuthStatusLoading] = useState(true);
-  const [authToken, setAuthToken] = useState<string>('');
+  const [authToken, setAuthToken] = useState<string>(() => readStoredAuthToken());
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authNotice, setAuthNotice] = useState<string>('');
   const [adminLearningMode, setAdminLearningMode] = useState<boolean>(false);
@@ -5902,15 +5925,50 @@ function AppShell() {
   const restoreSession = useCallback(async () => {
     setAuthStatusLoading(true);
     try {
-      const res = await fetch('/api/auth/me', { credentials: 'include' });
+      const storedTok = readStoredAuthToken();
+      const cachedFbTok = await getFreshAdminFirebaseIdToken(false).catch(() => null);
+      const hdrs: Record<string, string> = {};
+      if (storedTok) hdrs.Authorization = `Bearer ${storedTok}`;
+      if (cachedFbTok) hdrs['X-Firebase-Id-Token'] = cachedFbTok;
+
+      const res = await fetch('/api/auth/me', {
+        credentials: 'include',
+        headers: hdrs,
+      });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.user && data?.authenticated !== false) {
-        setAuthToken(String(data.token || '__cookie__'));
+        const nextTok = String(data.token || storedTok || '__cookie__');
+        setAuthToken(nextTok);
+        saveStoredAuthToken(nextTok);
         setAuthUser(data.user as AuthUser);
-      } else {
-        setAuthToken('');
-        setAuthUser(null);
+        return;
       }
+
+      // If cookie/HMAC token failed across cold Vercel lambdas, recover via active Firebase Admin session
+      const freshFbTok = await getFreshAdminFirebaseIdToken(true).catch(() => null);
+      if (freshFbTok) {
+        const fbRes = await fetch('/api/auth/firebase-admin', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Firebase-Id-Token': freshFbTok,
+          },
+          body: JSON.stringify({ idToken: freshFbTok }),
+        });
+        const fbData = await fbRes.json().catch(() => ({}));
+        if (fbRes.ok && fbData?.user && fbData?.token) {
+          const recoveredTok = String(fbData.token);
+          setAuthToken(recoveredTok);
+          saveStoredAuthToken(recoveredTok);
+          setAuthUser(fbData.user as AuthUser);
+          return;
+        }
+      }
+
+      saveStoredAuthToken('');
+      setAuthToken('');
+      setAuthUser(null);
     } catch {
       // Ignore transient error; LoginScreen handles sign-in
     } finally {
@@ -5923,15 +5981,24 @@ function AppShell() {
   }, [restoreSession]);
 
   const handleAuthenticated = useCallback((token: string, user: AuthUser) => {
-    setAuthToken(token || '__cookie__');
+    const finalTok = token || '__cookie__';
+    setAuthToken(finalTok);
+    saveStoredAuthToken(finalTok);
     setAuthUser(user);
     setAuthNotice('');
     setAdminLearningMode(false);
   }, []);
 
+  const handleTokenRefreshed = useCallback((newToken: string) => {
+    const finalTok = newToken || '__cookie__';
+    setAuthToken(finalTok);
+    saveStoredAuthToken(finalTok);
+  }, []);
+
   const handleLogout = useCallback(
     (notice?: string) => {
       const tok = authToken;
+      saveStoredAuthToken('');
       setAuthToken('');
       setAuthUser(null);
       setAuthNotice(notice || '');
@@ -5969,6 +6036,7 @@ function AppShell() {
         authUser={authUser}
         authToken={authToken}
         onLogout={handleLogout}
+        onTokenRefreshed={handleTokenRefreshed}
         onEnterClassroom={() => {
           unlockBrowserAudioGesture();
           setAdminLearningMode(true);

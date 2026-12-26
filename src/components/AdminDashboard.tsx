@@ -9,7 +9,6 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
-  Clock,
   Cloud,
   Copy,
   Download,
@@ -55,11 +54,11 @@ import type {
   SubscriptionEffectiveStatus,
 } from '../types';
 import { ApiSettingsModal } from './ApiSettingsModal';
-import { TrickA4ifLogo } from './TrickA4ifLogo';
 import {
   ALLOWED_ADMIN_EMAIL,
   FIREBASE_CONSOLE_LINKS,
   firebaseConfig,
+  getFreshAdminFirebaseIdToken,
   signOutFirebaseAdmin,
   syncGlobalModelToFirestore,
 } from '../firebase';
@@ -69,6 +68,7 @@ interface AdminDashboardProps {
   authUser: AuthUser;
   authToken: string;
   onLogout: (notice?: string) => void;
+  onTokenRefreshed?: (newToken: string) => void;
   onEnterClassroom?: () => void;
 }
 
@@ -136,6 +136,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   authUser,
   authToken,
   onLogout,
+  onTokenRefreshed,
   onEnterClassroom,
 }) => {
   const [users, setUsers] = useState<AdminUserSummary[]>([]);
@@ -154,6 +155,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
   const [toastMsg, setToastMsg] = useState('');
+  const [vercelSecretMissing, setVercelSecretMissing] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
   const [adminToolsOpen, setAdminToolsOpen] = useState(false);
   const adminToolsRef = useRef<HTMLDivElement | null>(null);
@@ -217,12 +219,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
+  useEffect(() => {
+    if (Object.keys(revealedKeys).length === 0) return;
+    const expiryTimer = window.setTimeout(() => {
+      setRevealedKeys({});
+    }, 45_000);
+    return () => window.clearTimeout(expiryTimer);
+  }, [revealedKeys]);
+
+  const selectedUserId = selectedUser?.id || '';
+  useEffect(() => {
+    setRevealedKeys((prev) => {
+      if (Object.keys(prev).length === 0) return prev;
+      if (!selectedUserId) return {};
+      const next: Record<string, string> = {};
+      for (const [key, val] of Object.entries(prev)) {
+        if (key.startsWith('admin:') || key.startsWith(`${selectedUserId}:`)) {
+          next[key] = val;
+        }
+      }
+      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
+    });
+  }, [selectedUserId]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      setRevealedKeys({});
+    };
+  }, []);
+
   // Global 3D Model Manager (Upload & Lock for all students)
   const [globalModelMeta, setGlobalModelMeta] = useState<GlobalModelMeta | null>(null);
   const [lockOnUpload, setLockOnUpload] = useState(true);
   const [uploadingModel, setUploadingModel] = useState(false);
   const [updatingModelLock, setUpdatingModelLock] = useState(false);
   const modelFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const latestTokenRef = useRef(authToken);
+  latestTokenRef.current = authToken;
 
   const authHeaders = useMemo<Record<string, string>>(() => {
     const h: Record<string, string> = {};
@@ -231,6 +268,99 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     return h;
   }, [authToken]);
+
+  const buildAdminHeaders = useCallback(
+    async (
+      extra?: HeadersInit,
+      forceFbRefresh = false,
+      overrideBearer?: string
+    ): Promise<Record<string, string>> => {
+      const merged: Record<string, string> = {};
+      if (extra) {
+        new Headers(extra).forEach((v, k) => {
+          merged[k] = v;
+        });
+      }
+      const activeTok = overrideBearer ?? latestTokenRef.current;
+      if (activeTok && activeTok !== '__cookie__' && !merged.Authorization && !merged.authorization) {
+        merged.Authorization = `Bearer ${activeTok}`;
+      }
+      const fbTok = await getFreshAdminFirebaseIdToken(forceFbRefresh).catch(() => null);
+      if (fbTok) {
+        merged['X-Firebase-Id-Token'] = fbTok;
+      }
+      return merged;
+    },
+    []
+  );
+
+  const refreshAdminSession = useCallback(async (): Promise<string | null> => {
+    const fbTok = await getFreshAdminFirebaseIdToken(true).catch(() => null);
+    if (!fbTok) return null;
+    try {
+      const res = await fetch('/api/auth/firebase-admin', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Firebase-Id-Token': fbTok,
+        },
+        body: JSON.stringify({ idToken: fbTok }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.token) {
+        const nextTok = String(data.token);
+        latestTokenRef.current = nextTok;
+        onTokenRefreshed?.(nextTok);
+        return nextTok;
+      }
+    } catch {
+      // Ignore network hiccup during silent refresh
+    }
+    return null;
+  }, [onTokenRefreshed]);
+
+  const adminFetch = useCallback(
+    async (url: string, init: RequestInit = {}): Promise<Response> => {
+      const hdrs = await buildAdminHeaders(init.headers, false);
+      let res = await fetch(url, {
+        ...init,
+        credentials: 'include',
+        headers: hdrs,
+      });
+      if (res.status === 401 || res.status === 403) {
+        const refreshedTok = await refreshAdminSession();
+        if (refreshedTok) {
+          const retryHdrs = await buildAdminHeaders(init.headers, false, refreshedTok);
+          res = await fetch(url, {
+            ...init,
+            credentials: 'include',
+            headers: retryHdrs,
+          });
+        }
+      }
+      return res;
+    },
+    [buildAdminHeaders, refreshAdminSession]
+  );
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((h) => {
+        if (!active || !h) return;
+        if (h.hostingRuntime === 'vercel-serverless' && h.hasSessionSecretEnv === false) {
+          setVercelSecretMissing(true);
+        } else {
+          setVercelSecretMissing(false);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -281,12 +411,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       try {
         const [usersRes, cfgRes, modelRes] = await Promise.all([
-          fetch('/api/admin/users', { headers: authHeaders, credentials: 'include' }),
-          fetch('/api/config', { headers: authHeaders, credentials: 'include' }),
-          fetch('/api/model/meta', { headers: authHeaders, credentials: 'include' }),
+          adminFetch('/api/admin/users'),
+          adminFetch('/api/config'),
+          adminFetch('/api/model/meta'),
         ]);
         if (usersRes.status === 401 || usersRes.status === 403) {
-          onLogout('অ্যাডমিন সেশন শেষ হয়েছে, পুনরায় লগইন করুন।');
+          if (!silent) {
+            onLogout('অ্যাডমিন সেশন শেষ হয়েছে, পুনরায় লগইন করুন।');
+          }
           return;
         }
         const usersData = await usersRes.json();
@@ -318,7 +450,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
       }
     },
-    [authHeaders, onLogout, syncProviderStatus]
+    [adminFetch, onLogout, syncProviderStatus]
   );
 
   useEffect(() => {
@@ -352,10 +484,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setConfirmDeleteId(null);
     setEditNewPassword('');
     try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
-        headers: authHeaders,
-        credentials: 'include',
-      });
+      const res = await adminFetch(`/api/admin/users/${encodeURIComponent(userId)}`);
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'ইউজারের তথ্য লোড হয়নি');
       const u = data.user as AdminUserDetail;
@@ -375,10 +504,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setErrorMsg('');
     setCreating(true);
     try {
-      const res = await fetch('/api/admin/users', {
+      const res = await adminFetch('/api/admin/users', {
         method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: newEmail.trim().toLowerCase(),
           password: newPassword,
@@ -414,10 +542,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setDrawerError('');
     setErrorMsg('');
     try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
+      const res = await adminFetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
         method: 'PATCH',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
       const data = await res.json();
@@ -455,10 +582,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setDrawerError('');
     setErrorMsg('');
     try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
+      const res = await adminFetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
         method: 'DELETE',
-        credentials: 'include',
-        headers: authHeaders,
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'ইউজার রিমুভ করা যায়নি');
@@ -488,13 +613,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setDrawerError('');
     try {
       const endpoint = `/api/admin/users/${encodeURIComponent(userId)}/providers/${encodeURIComponent(providerId)}`;
-      const res = await fetch(endpoint, {
+      const res = await adminFetch(endpoint, {
         method: action === 'delete' ? 'DELETE' : 'PATCH',
-        credentials: 'include',
-        headers:
-          action === 'delete'
-            ? authHeaders
-            : { 'Content-Type': 'application/json', ...authHeaders },
+        headers: action === 'delete' ? undefined : { 'Content-Type': 'application/json' },
         body: action === 'delete' ? undefined : JSON.stringify({ enabled: Boolean(nextEnabled) }),
       });
       const data = await res.json().catch(() => ({}));
@@ -539,12 +660,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     setRevealingKeyId(cacheKey);
     try {
-      const res = await fetch(
+      const res = await adminFetch(
         `/api/admin/users/${encodeURIComponent(userId)}/providers/${encodeURIComponent(providerId)}/reveal`,
         {
           method: 'POST',
-          credentials: 'include',
-          headers: authHeaders,
         }
       );
       const data = await res.json().catch(() => ({}));
@@ -570,12 +689,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!keyToCopy) {
       setRevealingKeyId(cacheKey);
       try {
-        const res = await fetch(
+        const res = await adminFetch(
           `/api/admin/users/${encodeURIComponent(userId)}/providers/${encodeURIComponent(providerId)}/reveal`,
           {
             method: 'POST',
-            credentials: 'include',
-            headers: authHeaders,
           }
         );
         const data = await res.json().catch(() => ({}));
@@ -632,14 +749,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setErrorMsg('');
     try {
       const buffer = await file.arrayBuffer();
-      const res = await fetch('/api/admin/global-model', {
+      const res = await adminFetch('/api/admin/global-model', {
         method: 'POST',
-        credentials: 'include',
         headers: {
           'Content-Type': 'application/octet-stream',
           'x-model-filename': encodeURIComponent(file.name),
           'x-model-locked': String(lockOnUpload),
-          ...authHeaders,
         },
         body: buffer,
       });
@@ -671,10 +786,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setErrorMsg('');
     try {
       const nextLocked = !globalModelMeta.locked;
-      const res = await fetch('/api/admin/global-model', {
+      const res = await adminFetch('/api/admin/global-model', {
         method: 'PATCH',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ locked: nextLocked }),
       });
       const data = await res.json();
@@ -706,10 +820,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setUpdatingModelLock(true);
     setErrorMsg('');
     try {
-      const res = await fetch('/api/admin/global-model', {
+      const res = await adminFetch('/api/admin/global-model', {
         method: 'DELETE',
-        credentials: 'include',
-        headers: authHeaders,
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'মডেল মুছে ফেলা যায়নি');
@@ -833,7 +945,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* Top Admin Command Bar */}
       <header className="relative z-30 flex h-[64px] shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] bg-[#060A13]/90 px-3 backdrop-blur-xl sm:px-5 lg:px-6">
         <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
-          <TrickA4ifLogo size="md" />
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h1 className="truncate font-display text-xs font-bold text-slate-50 sm:text-base">
@@ -965,6 +1076,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* Main Scrollable Content */}
       <main className="flex-1 overflow-y-auto p-4 sm:p-6">
         <div className="mx-auto max-w-7xl space-y-5">
+          {vercelSecretMissing && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 px-4 py-2.5 text-xs text-amber-100">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-amber-400" />
+                <span>
+                  Vercel Project Settings-এ <strong>SESSION_SECRET</strong> (৬৪ অক্ষরের হেক্স) যোগ করা নেই। স্থায়ী স্টুডেন্ট সেশনের জন্য এটি যোগ করে পুনরায় ডিপ্লয় করুন।
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeployGuideOpen(true)}
+                className="shrink-0 rounded-lg border border-amber-400/40 bg-amber-500/20 px-2.5 py-1 font-semibold text-amber-100 hover:bg-amber-500/30"
+              >
+                গাইড দেখুন
+              </button>
+            </div>
+          )}
+
           {toastMsg && (
             <div className="flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-4 py-2.5 text-xs font-medium text-emerald-200">
               <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
@@ -2889,32 +3018,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
-              {/* LIVE AI STUDIO & REFERENCE LINKS */}
-              <div className="rounded-2xl border border-white/[0.08] bg-[#070B14] p-3.5">
-                <div className="mb-2 text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                  অতিরিক্ত রেফারেন্স লিংক
-                </div>
-                <div className="flex flex-wrap gap-2 text-[11px]">
-                  <a
-                    href="https://ais-dev-nxsph3cs7spde3fjgr4jqy-251742992614.asia-southeast1.run.app"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#101727] px-2.5 py-1 text-slate-300 hover:text-emerald-300"
-                  >
-                    <span>AI Studio Dev URL</span>
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
-                  <a
-                    href="https://ais-pre-nxsph3cs7spde3fjgr4jqy-251742992614.asia-southeast1.run.app"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#101727] px-2.5 py-1 text-slate-300 hover:text-emerald-300"
-                  >
-                    <span>AI Studio Shared URL</span>
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
-                </div>
-              </div>
             </div>
 
             <div className="flex justify-end border-t border-white/[0.08] bg-[#070B14] px-5 py-3">

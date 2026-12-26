@@ -433,7 +433,7 @@ class PdfCanvasBuilder {
         ctx.font = `16px 'Plus Jakarta Sans', system-ui, sans-serif`;
         ctx.textBaseline = 'bottom';
         ctx.fillText(
-          `TRICK A4IF CYBER TEAM · HTML5 AI Studio`,
+          `TRICK A4IF CYBER TEAM · HTML5 Studio`,
           MARGIN_X,
           PAGE_H - 30
         );

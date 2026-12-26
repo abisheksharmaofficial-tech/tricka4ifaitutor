@@ -17,8 +17,6 @@ Production-ready 3D live voice HTML5 AI Tutor featuring **TRICK A4IF Trigger**, 
 | **Create New GitHub Repository** | https://github.com/new |
 | **Import & Deploy on Vercel** | https://vercel.com/new |
 | **Cloudflare Pages Dashboard** | https://dash.cloudflare.com/ |
-| **AI Studio Dev Preview** | https://ais-dev-nxsph3cs7spde3fjgr4jqy-251742992614.asia-southeast1.run.app |
-| **AI Studio Shared App** | https://ais-pre-nxsph3cs7spde3fjgr4jqy-251742992614.asia-southeast1.run.app |
 
 ---
 
@@ -52,7 +50,7 @@ Firebase public Web config is bundled cleanly in `firebase-applet-config.json` a
    - Your Cloudflare Pages domain (e.g. `your-app.pages.dev`)
    - Any custom domain you attach
 3. Admin sign-in is locked to `abishek.sharma.official@gmail.com` (configurable via `ALLOWED_ADMIN_EMAIL` / `VITE_ALLOWED_ADMIN_EMAIL`).
-   - On the login screen, click the **TRICK A4IF** logo **5 times** to open the hidden Admin Google Sign-In dialog.
+   - On the login screen, click the **TRICK A4IF CYBER TEAM** heading **5 times** to open the hidden Admin Google Sign-In dialog.
 
 ---
 

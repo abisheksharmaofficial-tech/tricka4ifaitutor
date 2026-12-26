@@ -11,6 +11,88 @@ import WebSocket from 'ws';
 
 const PORT = Number(process.env.PORT || 3000);
 const BASE_DIR = process.cwd();
+const APP_BOOT_ID = crypto.randomBytes(8).toString('hex');
+
+interface WorkspaceStampCache {
+  stamp: string;
+  computedAt: number;
+}
+
+let workspaceStampCache: WorkspaceStampCache | null = null;
+let lastObservedCodeStamp = '';
+let activeViteDevServer: { moduleGraph: { invalidateAll: () => void } } | null = null;
+
+function collectFileFingerprints(dirPath: string, rootDir: string, out: string[]): void {
+  if (!fs.existsSync(dirPath)) return;
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      collectFileFingerprints(full, rootDir, out);
+    } else if (entry.isFile()) {
+      try {
+        const st = fs.statSync(full);
+        const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+        out.push(`${rel}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+      } catch {
+        // Ignore transient file state
+      }
+    }
+  }
+}
+
+function getWorkspaceCodeStamp(force = false): string {
+  const now = Date.now();
+  if (!force && workspaceStampCache && now - workspaceStampCache.computedAt < 1200) {
+    return workspaceStampCache.stamp;
+  }
+
+  const lines: string[] = [];
+  const rootTargets =
+    process.env.NODE_ENV === 'production'
+      ? ['dist/index.html', 'package.json']
+      : ['index.html', 'vite.config.ts', 'package.json', 'server.ts'];
+  for (const rel of rootTargets) {
+    const full = path.join(BASE_DIR, rel);
+    try {
+      if (fs.existsSync(full)) {
+        const st = fs.statSync(full);
+        lines.push(`${rel}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+      }
+    } catch {
+      // Ignore stat failures
+    }
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    collectFileFingerprints(path.join(BASE_DIR, 'dist'), BASE_DIR, lines);
+  } else {
+    collectFileFingerprints(path.join(BASE_DIR, 'src'), BASE_DIR, lines);
+  }
+
+  const stamp =
+    lines.length > 0
+      ? crypto.createHash('sha1').update(lines.join('|')).digest('hex').slice(0, 16)
+      : APP_BOOT_ID;
+
+  if (lastObservedCodeStamp && stamp !== lastObservedCodeStamp && activeViteDevServer) {
+    try {
+      activeViteDevServer.moduleGraph.invalidateAll();
+    } catch {
+      // Ignore invalidation error
+    }
+  }
+  lastObservedCodeStamp = stamp;
+  workspaceStampCache = { stamp, computedAt: now };
+  return stamp;
+}
 
 function resolveRuntimeDataDir(): string {
   const custom = (process.env.DATA_DIR || '').trim();
@@ -98,15 +180,23 @@ function parseAllowedCorsOrigins(): Set<string> {
 const ALLOWED_CORS_ORIGINS = parseAllowedCorsOrigins();
 
 function loadFirebaseProjectId(): string | undefined {
-  try {
-    if (fs.existsSync(FIREBASE_CONFIG_PATH)) {
-      const cfg = JSON.parse(fs.readFileSync(FIREBASE_CONFIG_PATH, 'utf-8')) as {
-        projectId?: string;
-      };
-      if (cfg.projectId?.trim()) return cfg.projectId.trim();
+  const envPid = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+  if (envPid) return envPid;
+  const candidatePaths = [
+    FIREBASE_CONFIG_PATH,
+    path.join(path.dirname(new URL(import.meta.url).pathname), 'firebase-applet-config.json'),
+  ];
+  for (const cfgPath of candidatePaths) {
+    try {
+      if (fs.existsSync(cfgPath)) {
+        const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as {
+          projectId?: string;
+        };
+        if (cfg.projectId?.trim()) return cfg.projectId.trim();
+      }
+    } catch {
+      // Try next config path
     }
-  } catch {
-    // Fallback to environment
   }
   return process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT || undefined;
 }
@@ -135,22 +225,95 @@ function resolveSessionSecret(): string {
 }
 
 const SESSION_SIGNING_SECRET = resolveSessionSecret();
+const SECRET_KEY_PRIMARY = crypto
+  .createHash('sha256')
+  .update(
+    `tricka4if-secret-at-rest-v1:${(process.env.DATA_ENCRYPTION_KEY || '').trim() || SESSION_SIGNING_SECRET}`,
+    'utf8'
+  )
+  .digest();
+const SECRET_KEY_FALLBACK = crypto
+  .createHash('sha256')
+  .update(`tricka4if-secret-at-rest-v1:${SESSION_SIGNING_SECRET}`, 'utf8')
+  .digest();
+
+const ENC_SECRET_PREFIX = 'enc:v1:';
 const SAFE_FILENAME_RE = /^[A-Za-z0-9_-]{1,48}\.html$/;
 const SAFE_MODEL_RE = /^[A-Za-z0-9._:/-]{1,100}$/;
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
-function writeJsonAtomicSync(filePath: string, data: unknown): void {
+function encryptSecretAtRest(plain: string): string {
+  const clean = String(plain || '').trim();
+  if (!clean) return '';
+  if (clean.startsWith(ENC_SECRET_PREFIX)) return clean;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', SECRET_KEY_PRIMARY, iv);
+  const encrypted = Buffer.concat([cipher.update(clean, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${ENC_SECRET_PREFIX}${iv.toString('base64url')}:${tag.toString('base64url')}:${encrypted.toString('base64url')}`;
+}
+
+function decryptSecretAtRest(stored: string): string {
+  const raw = String(stored || '').trim();
+  if (!raw) return '';
+  if (!raw.startsWith(ENC_SECRET_PREFIX)) return raw;
+  const parts = raw.slice(ENC_SECRET_PREFIX.length).split(':');
+  if (parts.length !== 3) return '';
+  const [ivB64, tagB64, dataB64] = parts;
+  let iv: Buffer;
+  let tag: Buffer;
+  let cipherBuf: Buffer;
+  try {
+    iv = Buffer.from(ivB64, 'base64url');
+    tag = Buffer.from(tagB64, 'base64url');
+    cipherBuf = Buffer.from(dataB64, 'base64url');
+  } catch {
+    return '';
+  }
+  if (iv.length !== 12 || tag.length !== 16) return '';
+  for (const key of [SECRET_KEY_PRIMARY, SECRET_KEY_FALLBACK]) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      const out = Buffer.concat([decipher.update(cipherBuf), decipher.final()]).toString('utf8').trim();
+      if (out) return out;
+    } catch {
+      // Try fallback key if DATA_ENCRYPTION_KEY rotated
+    }
+  }
+  return '';
+}
+
+function assertNoSymlinkPath(targetPath: string, rootBoundary?: string): void {
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedRoot = rootBoundary ? path.resolve(rootBoundary) : null;
+  let cursor = resolvedTarget;
+  while (cursor && cursor !== path.dirname(cursor)) {
+    if (fs.existsSync(cursor)) {
+      const st = fs.lstatSync(cursor);
+      if (st.isSymbolicLink()) {
+        throw new Error('SECURITY_SYMLINK_BLOCKED');
+      }
+    }
+    if (resolvedRoot && cursor === resolvedRoot) break;
+    cursor = path.dirname(cursor);
+  }
+}
+
+function writeJsonAtomicSync(filePath: string, data: unknown, mode = 0o600): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  assertNoSymlinkPath(filePath, DATA_DIR);
   const tmpPath = `${filePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode });
   fs.renameSync(tmpPath, filePath);
 }
 
-function writeTextAtomicSync(filePath: string, content: string): void {
+function writeTextAtomicSync(filePath: string, content: string, mode = 0o600): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  assertNoSymlinkPath(filePath, DATA_DIR);
   const tmpPath = `${filePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, content, 'utf-8');
+  fs.writeFileSync(tmpPath, content, { encoding: 'utf-8', mode });
   fs.renameSync(tmpPath, filePath);
 }
 
@@ -404,6 +567,7 @@ interface StudentPsychCue {
 }
 
 interface LessonProgressStore {
+  ownerUserId?: string;
   mode: TutorMode;
   brainConfig: BrainConfig;
   curriculum: ClassCurriculum;
@@ -1101,75 +1265,96 @@ function defaultProviders(): ProviderConfig[] {
 function loadApiConfigRaw(): ApiConfigStore {
   if (!fs.existsSync(API_CONFIG_PATH)) {
     const initial: ApiConfigStore = { providers: defaultProviders(), activeProviderId: null };
-    writeJsonAtomicSync(API_CONFIG_PATH, initial);
+    saveApiConfigRaw(initial);
     return initial;
   }
   try {
+    assertNoSymlinkPath(API_CONFIG_PATH, DATA_DIR);
     const parsed = JSON.parse(fs.readFileSync(API_CONFIG_PATH, 'utf-8')) as ApiConfigStore;
     if (!Array.isArray(parsed.providers)) throw new Error('Invalid providers array');
-    const filtered = parsed.providers.filter(
-      (p) => p && (p.type === 'gemini' || p.type === 'openai' || p.type === 'anthropic')
-    );
+    let needsAtRestMigration = false;
+    const filtered = parsed.providers
+      .filter((p) => p && (p.type === 'gemini' || p.type === 'openai' || p.type === 'anthropic'))
+      .map((p) => {
+        const storedKey = String(p.apiKey || '').trim();
+        if (storedKey && !storedKey.startsWith(ENC_SECRET_PREFIX)) {
+          needsAtRestMigration = true;
+        }
+        return {
+          ...p,
+          apiKey: decryptSecretAtRest(storedKey),
+        };
+      });
     if (filtered.length && !filtered.some((p) => p.type === 'gemini')) {
       const geminiDefault = defaultProviders().find((p) => p.type === 'gemini');
       if (geminiDefault) filtered.unshift(geminiDefault);
     }
-    return {
+    const result: ApiConfigStore = {
       providers: filtered.length ? filtered : defaultProviders(),
       activeProviderId: filtered.some((p) => p.id === parsed.activeProviderId)
         ? parsed.activeProviderId
         : null,
     };
+    if (needsAtRestMigration) {
+      saveApiConfigRaw(result);
+    }
+    return result;
   } catch {
     const fallback: ApiConfigStore = { providers: defaultProviders(), activeProviderId: null };
-    writeJsonAtomicSync(API_CONFIG_PATH, fallback);
+    saveApiConfigRaw(fallback);
     return fallback;
   }
 }
 
 function saveApiConfigRaw(data: ApiConfigStore): void {
-  writeJsonAtomicSync(API_CONFIG_PATH, data);
+  const encryptedStore: ApiConfigStore = {
+    activeProviderId: data.activeProviderId,
+    providers: (Array.isArray(data.providers) ? data.providers : []).map((p) => ({
+      ...p,
+      apiKey: p.apiKey ? encryptSecretAtRest(p.apiKey) : '',
+    })),
+  };
+  writeJsonAtomicSync(API_CONFIG_PATH, encryptedStore, 0o600);
 }
 
 function normalizePersonalProviderList(raw: unknown, ownerUserId?: string): ProviderConfig[] {
   if (!Array.isArray(raw)) return [];
   return raw
-    .filter(
-      (item): item is ProviderConfig =>
-        Boolean(
-          item &&
-            typeof item === 'object' &&
-            typeof (item as ProviderConfig).id === 'string' &&
-            ['gemini', 'openai', 'anthropic'].includes(String((item as ProviderConfig).type)) &&
-            typeof (item as ProviderConfig).apiKey === 'string' &&
-            (item as ProviderConfig).apiKey.trim().length > 0 &&
-            (!ownerUserId ||
-              !(item as ProviderConfig).ownerUserId ||
-              (item as ProviderConfig).ownerUserId === ownerUserId)
-        )
-    )
-    .map((item, idx) => ({
-      id: item.id,
-      ownerUserId: ownerUserId || item.ownerUserId,
-      name: String(item.name || item.id).slice(0, 80),
-      type: item.type,
-      baseUrl: String(item.baseUrl || '').trim(),
-      apiKey: String(item.apiKey || '').trim(),
-      keyFingerprint: item.keyFingerprint || hashApiKeyFingerprint(item.apiKey),
-      model: String(item.model || '').trim(),
-      presetModels: Array.isArray(item.presetModels) ? item.presetModels.slice(0, 60).map(String) : [],
-      enabled: Boolean(item.enabled),
-      priority: Number.isFinite(Number(item.priority)) ? Number(item.priority) : idx + 1,
-      verified: typeof item.verified === 'boolean' ? item.verified : item.lastStatus === 'Live',
-      usageCount: Number.isFinite(Number(item.usageCount)) ? Math.max(0, Number(item.usageCount)) : 0,
-      tokensUsed: Number.isFinite(Number(item.tokensUsed)) ? Math.max(0, Number(item.tokensUsed)) : 0,
-      lastUsedAt: item.lastUsedAt || null,
-      addedAt: item.addedAt || new Date().toISOString(),
-      lastLatencyMs: item.lastLatencyMs ?? null,
-      lastStatus: item.lastStatus || 'Idle',
-      lastError: item.lastError || '',
-      quotaInfo: item.quotaInfo && typeof item.quotaInfo === 'object' ? item.quotaInfo : null,
-    }))
+    .filter((item): item is ProviderConfig => {
+      if (!item || typeof item !== 'object') return false;
+      const cand = item as ProviderConfig;
+      if (typeof cand.id !== 'string' || !SAFE_ID_RE.test(cand.id)) return false;
+      if (!['gemini', 'openai', 'anthropic'].includes(String(cand.type))) return false;
+      if (typeof cand.apiKey !== 'string' || cand.apiKey.trim().length === 0) return false;
+      if (ownerUserId && cand.ownerUserId && cand.ownerUserId !== ownerUserId) return false;
+      return true;
+    })
+    .map((item, idx) => {
+      const decryptedKey = decryptSecretAtRest(item.apiKey);
+      return {
+        id: item.id,
+        ownerUserId: ownerUserId || item.ownerUserId,
+        name: String(item.name || item.id).slice(0, 80),
+        type: item.type,
+        baseUrl: String(item.baseUrl || '').trim(),
+        apiKey: decryptedKey,
+        keyFingerprint: item.keyFingerprint || hashApiKeyFingerprint(decryptedKey),
+        model: String(item.model || '').trim(),
+        presetModels: Array.isArray(item.presetModels) ? item.presetModels.slice(0, 60).map(String) : [],
+        enabled: Boolean(item.enabled),
+        priority: Number.isFinite(Number(item.priority)) ? Number(item.priority) : idx + 1,
+        verified: typeof item.verified === 'boolean' ? item.verified : item.lastStatus === 'Live',
+        usageCount: Number.isFinite(Number(item.usageCount)) ? Math.max(0, Number(item.usageCount)) : 0,
+        tokensUsed: Number.isFinite(Number(item.tokensUsed)) ? Math.max(0, Number(item.tokensUsed)) : 0,
+        lastUsedAt: item.lastUsedAt || null,
+        addedAt: item.addedAt || new Date().toISOString(),
+        lastLatencyMs: item.lastLatencyMs ?? null,
+        lastStatus: item.lastStatus || 'Idle',
+        lastError: item.lastError || '',
+        quotaInfo: item.quotaInfo && typeof item.quotaInfo === 'object' ? item.quotaInfo : null,
+      };
+    })
+    .filter((item) => item.apiKey.length > 0)
     .sort((a, b) => a.priority - b.priority)
     .slice(0, MAX_PERSONAL_PROVIDERS)
     .map((item, idx) => ({ ...item, priority: idx + 1 }));
@@ -1538,6 +1723,7 @@ function resolveProgressFilePath(studentId = 'default-student'): string {
   if (!target.startsWith(`${root}${path.sep}`)) {
     return LESSON_PROGRESS_PATH;
   }
+  assertNoSymlinkPath(target, root);
   return target;
 }
 
@@ -1545,14 +1731,33 @@ function loadLessonProgress(studentId = 'default-student'): LessonProgressStore 
   const filePath = resolveProgressFilePath(studentId);
   if (!fs.existsSync(filePath)) {
     const initial = defaultLessonProgress();
-    writeJsonAtomicSync(filePath, initial);
+    initial.ownerUserId = studentId;
+    saveLessonProgress(initial, studentId);
     return initial;
   }
   try {
+    assertNoSymlinkPath(filePath, DATA_DIR);
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as LessonProgressStore;
     if (!Array.isArray(parsed.messages) || parsed.messages.length === 0) {
       throw new Error('Empty progress');
     }
+    if (
+      studentId !== 'default-student' &&
+      parsed.ownerUserId &&
+      parsed.ownerUserId !== studentId
+    ) {
+      throw new RlsViolationError('অন্য শিক্ষার্থীর প্রগ্রেস রেকর্ডে প্রবেশাধিকার অনুমোদিত নয়।');
+    }
+    parsed.ownerUserId = studentId;
+    const rawPersonalList = Array.isArray(parsed.personalProviders) ? parsed.personalProviders : [];
+    const needsSecretMigration = rawPersonalList.some(
+      (p) =>
+        p &&
+        typeof p === 'object' &&
+        typeof p.apiKey === 'string' &&
+        p.apiKey.trim().length > 0 &&
+        !p.apiKey.trim().startsWith(ENC_SECRET_PREFIX)
+    );
     parsed.brainConfig = sanitizeBrainConfig(parsed.brainConfig);
     if (!Array.isArray(parsed.quizHistory)) parsed.quizHistory = [];
     if (parsed.quizHistory.length > MAX_QUIZ_HISTORY) {
@@ -1610,15 +1815,30 @@ function loadLessonProgress(studentId = 'default-student'): LessonProgressStore 
       parsed.studyDate = today;
       parsed.todayStudySeconds = 0;
     }
+    if (needsSecretMigration) {
+      saveLessonProgress(parsed, studentId);
+    }
     return parsed;
-  } catch {
+  } catch (err) {
+    if (err instanceof RlsViolationError) {
+      throw err;
+    }
     const initial = defaultLessonProgress();
-    writeJsonAtomicSync(filePath, initial);
+    initial.ownerUserId = studentId;
+    saveLessonProgress(initial, studentId);
     return initial;
   }
 }
 
 function saveLessonProgress(data: LessonProgressStore, studentId = 'default-student'): void {
+  if (
+    studentId !== 'default-student' &&
+    data.ownerUserId &&
+    data.ownerUserId !== studentId
+  ) {
+    throw new RlsViolationError('Row-level ownership check failed while saving progress.');
+  }
+  data.ownerUserId = studentId;
   if (Array.isArray(data.messages) && data.messages.length > MAX_STORED_MESSAGES) {
     data.messages = data.messages.slice(-MAX_STORED_MESSAGES);
   }
@@ -1631,8 +1851,19 @@ function saveLessonProgress(data: LessonProgressStore, studentId = 'default-stud
   if (Array.isArray(data.savedFiles) && data.savedFiles.length > MAX_SAVED_FILES) {
     data.savedFiles = data.savedFiles.slice(-MAX_SAVED_FILES);
   }
+  const normalizedPersonal = normalizePersonalProviderList(data.personalProviders, studentId);
+  data.personalProviders = normalizedPersonal;
+  const diskData: LessonProgressStore = {
+    ...data,
+    ownerUserId: studentId,
+    personalProviders: normalizedPersonal.map((p) => ({
+      ...p,
+      ownerUserId: studentId,
+      apiKey: p.apiKey ? encryptSecretAtRest(p.apiKey) : '',
+    })),
+  };
   const filePath = resolveProgressFilePath(studentId);
-  writeJsonAtomicSync(filePath, data);
+  writeJsonAtomicSync(filePath, diskData, 0o600);
 }
 
 interface LabCheckItem {
@@ -1747,14 +1978,21 @@ function recordActivity(progress: LessonProgressStore, xpGain = 0): void {
   }
 }
 
-const leaderboardStreamClients = new Set<Response>();
+interface LeaderboardStreamClient {
+  res: Response;
+  userId: string;
+  role: AuthRole;
+}
+
+const leaderboardStreamClients = new Set<LeaderboardStreamClient>();
 
 function loadLeaderboardRaw(): LeaderboardRecord[] {
   if (!fs.existsSync(LEADERBOARD_PATH)) {
-    writeJsonAtomicSync(LEADERBOARD_PATH, []);
+    writeJsonAtomicSync(LEADERBOARD_PATH, [], 0o600);
     return [];
   }
   try {
+    assertNoSymlinkPath(LEADERBOARD_PATH, DATA_DIR);
     const parsed = JSON.parse(fs.readFileSync(LEADERBOARD_PATH, 'utf-8'));
     return Array.isArray(parsed) ? (parsed as LeaderboardRecord[]) : [];
   } catch {
@@ -1762,7 +2000,10 @@ function loadLeaderboardRaw(): LeaderboardRecord[] {
   }
 }
 
-function sortLeaderboard(records: LeaderboardRecord[]) {
+function sortLeaderboard(
+  records: LeaderboardRecord[],
+  viewer?: { id: string; role: AuthRole }
+) {
   return [...records]
     .sort((a, b) => {
       if (b.totalXp !== a.totalXp) return b.totalXp - a.totalXp;
@@ -1770,24 +2011,32 @@ function sortLeaderboard(records: LeaderboardRecord[]) {
       if (b.quizzesCompleted !== a.quizzesCompleted) return b.quizzesCompleted - a.quizzesCompleted;
       return new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime();
     })
-    .map((r) => ({
-      studentId: r.studentId,
-      name: r.name,
-      totalXp: r.totalXp,
-      sessionsCount: r.sessionsCount,
-      quizzesCompleted: r.quizzesCompleted,
-      modulesCompleted: r.modulesCompleted,
-      currentLevel: r.currentLevel,
-      lastActiveAt: r.lastActiveAt,
-    }));
+    .map((r, idx) => {
+      const isSelf = Boolean(viewer && r.studentId === viewer.id);
+      const canSeeRawId = isSelf || viewer?.role === 'admin';
+      return {
+        studentId: canSeeRawId ? r.studentId : `peer-${idx + 1}`,
+        isSelf,
+        name: r.name,
+        totalXp: r.totalXp,
+        sessionsCount: r.sessionsCount,
+        quizzesCompleted: r.quizzesCompleted,
+        modulesCompleted: r.modulesCompleted,
+        currentLevel: r.currentLevel,
+        lastActiveAt: r.lastActiveAt,
+      };
+    });
 }
 
 function broadcastLeaderboard(): void {
-  const entries = sortLeaderboard(loadLeaderboardRaw());
-  const payload = `event: leaderboard\ndata: ${JSON.stringify({ entries })}\n\n`;
+  const rawRecords = loadLeaderboardRaw();
   for (const client of leaderboardStreamClients) {
     try {
-      client.write(payload);
+      const entries = sortLeaderboard(rawRecords, {
+        id: client.userId,
+        role: client.role,
+      });
+      client.res.write(`event: leaderboard\ndata: ${JSON.stringify({ entries })}\n\n`);
     } catch {
       leaderboardStreamClients.delete(client);
     }
@@ -1857,13 +2106,13 @@ interface AuthenticatedRequest extends Request {
 }
 
 const AUTH_RATE_WINDOW_MS = 5 * 60 * 1000;
-const MAX_LOGIN_ATTEMPTS = 8;
-const MAX_IP_LOGIN_ATTEMPTS = 24;
-const MAX_ADMIN_SETUP_ATTEMPTS = 8;
+const MAX_LOGIN_ATTEMPTS = 12;
+const MAX_IP_LOGIN_ATTEMPTS = 36;
+const MAX_ADMIN_SETUP_ATTEMPTS = 20;
 const authRateBuckets = new Map<string, number[]>();
 
 const GLOBAL_RATE_WINDOW_MS = 60 * 1000;
-const GLOBAL_RATE_LIMIT = 120;
+const GLOBAL_RATE_LIMIT = 360;
 const apiFloodBuckets = new Map<string, number[]>();
 const MAX_RATE_BUCKET_KEYS = 5000;
 
@@ -1887,7 +2136,11 @@ function pruneMapIfOversized(bucketMap: Map<string, number[]>, windowMs: number)
 }
 
 function getClientIp(req: Request): string {
-  const raw = String(req.ip || req.socket?.remoteAddress || 'unknown').trim();
+  const cfIp = String(req.header('cf-connecting-ip') || '').trim();
+  const vercelIp = String(req.header('x-vercel-forwarded-for') || '').split(',')[0].trim();
+  const realIp = String(req.header('x-real-ip') || '').trim();
+  const xffIp = String(req.header('x-forwarded-for') || '').split(',')[0].trim();
+  const raw = String(cfIp || vercelIp || realIp || xffIp || req.ip || req.socket?.remoteAddress || 'unknown').trim();
   return raw.replace(/^::ffff:/i, '') || 'unknown';
 }
 
@@ -1957,7 +2210,7 @@ function clearAuthFailures(bucketKey: string): void {
 }
 
 function enforceGlobalRateLimit(req: Request, res: Response, next: NextFunction): void {
-  if (!req.path.startsWith('/api/') || req.path === '/api/health') {
+  if (!req.path.startsWith('/api/') || req.path === '/api/health' || req.path === '/api/app-version') {
     next();
     return;
   }
@@ -2187,12 +2440,16 @@ function defaultGlobalModelMeta(): GlobalModelMeta {
 
 function loadGlobalModelMeta(): GlobalModelMeta {
   try {
+    assertNoSymlinkPath(GLOBAL_MODEL_META_PATH, DATA_DIR);
     if (!fs.existsSync(GLOBAL_MODEL_META_PATH)) {
       return defaultGlobalModelMeta();
     }
     const parsed = JSON.parse(fs.readFileSync(GLOBAL_MODEL_META_PATH, 'utf-8')) as Partial<GlobalModelMeta>;
     const storedFile = String(parsed.storedFile || '').trim();
     const fullPath = storedFile ? path.resolve(UPLOADS_DIR, storedFile) : '';
+    if (fullPath) {
+      assertNoSymlinkPath(fullPath, UPLOADS_DIR);
+    }
     const exists =
       Boolean(parsed.hasModel) &&
       Boolean(storedFile) &&
@@ -2322,16 +2579,23 @@ function enforceSameOriginCsrf(req: Request, res: Response, next: NextFunction):
   }
 
   const authHeader = String(req.header('authorization') || '');
-  if (/^Bearer\s+\S+/i.test(authHeader)) {
+  const fbTokenHeader = String(req.header('x-firebase-id-token') || '').trim();
+  if (/^Bearer\s+\S+/i.test(authHeader) || fbTokenHeader.length > 20) {
     next();
     return;
   }
 
-  const rawHost = String(req.header('host') || '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-  const expectedHostname = rawHost.replace(/:\d+$/, '');
+  const candidateHosts = new Set<string>();
+  for (const headerVal of [req.header('host'), req.header('x-forwarded-host')]) {
+    const clean = String(headerVal || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (clean) candidateHosts.add(clean);
+  }
+  const candidateHostnames = new Set(
+    Array.from(candidateHosts).map((h) => h.replace(/:\d+$/, ''))
+  );
 
   const checkSourceUrl = (rawVal: string | undefined): boolean | null => {
     if (!rawVal) return null;
@@ -2341,7 +2605,7 @@ function enforceSameOriginCsrf(req: Request, res: Response, next: NextFunction):
       if (ALLOWED_CORS_ORIGINS.has(u.origin.toLowerCase())) return true;
       const srcHost = u.host.toLowerCase();
       const srcHostname = u.hostname.toLowerCase();
-      return Boolean(rawHost && (srcHost === rawHost || srcHostname === expectedHostname));
+      return candidateHosts.has(srcHost) || candidateHostnames.has(srcHostname);
     } catch {
       return false;
     }
@@ -2449,14 +2713,51 @@ function verifyAuthToken(token: string): VerifiedTokenPayload | null {
   }
 }
 
-function requireAuth(req: Request, res: Response, next: NextFunction): void {
+async function tryVerifyFirebaseAdminHeader(req: Request, res: Response): Promise<boolean> {
+  const fbIdToken = String(req.header('x-firebase-id-token') || '').trim();
+  if (!fbIdToken || fbIdToken.length > 8192) return false;
+  try {
+    const decoded = await getFirebaseAdminAuth(firebaseAdminApp).verifyIdToken(fbIdToken);
+    const verifiedEmail = normalizeEmail(decoded.email);
+    if (!decoded.email_verified || verifiedEmail !== ALLOWED_ADMIN_EMAIL) {
+      return false;
+    }
+    const freshToken = signAuthToken({
+      sub: 'admin',
+      role: 'admin',
+      email: ALLOWED_ADMIN_EMAIL,
+      ver: 1,
+    });
+    setSessionCookie(req, res, freshToken);
+    (req as AuthenticatedRequest).authUser = {
+      id: 'admin',
+      role: 'admin',
+      email: ALLOWED_ADMIN_EMAIL,
+      name: 'TRICK A4IF Admin',
+      jti: freshToken.split('.')[0]?.slice(0, 16),
+    };
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const rawToken = extractRequestToken(req);
   if (!rawToken) {
+    if (await tryVerifyFirebaseAdminHeader(req, res)) {
+      next();
+      return;
+    }
     res.status(401).json({ detail: 'অনুগ্রহ করে আগে লগইন করুন।', code: 'AUTH_REQUIRED' });
     return;
   }
   const payload = verifyAuthToken(rawToken);
   if (!payload) {
+    if (await tryVerifyFirebaseAdminHeader(req, res)) {
+      next();
+      return;
+    }
     res.status(401).json({ detail: 'লগইন সেশনের মেয়াদ শেষ বা টোকেন সঠিক নয়।', code: 'INVALID_TOKEN' });
     return;
   }
@@ -2619,22 +2920,86 @@ function decodeHeaderValue(raw: unknown): string {
   }
 }
 
-function extractStudentIdentity(req: Request) {
+class RlsViolationError extends Error {
+  statusCode: number;
+  code: string;
+  constructor(message = 'Row-level security access denied', statusCode = 403, code = 'RLS_ACCESS_DENIED') {
+    super(message);
+    this.name = 'RlsViolationError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+interface RlsPolicyContext {
+  actorId: string;
+  actorRole: AuthRole;
+  actorEmail: string;
+  actorName: string;
+  actorJti?: string;
+}
+
+function enforceRlsContext(req: Request): RlsPolicyContext {
   const authUser = (req as AuthenticatedRequest).authUser;
+  if (
+    !authUser ||
+    (authUser.role !== 'user' && authUser.role !== 'admin') ||
+    !SAFE_ID_RE.test(authUser.id)
+  ) {
+    throw new RlsViolationError('অনুমোদিত সেশন ছাড়া ডেটা অ্যাক্সেস করা যাবে না।', 401, 'AUTH_REQUIRED');
+  }
+  const claimedStudentId = String(req.header('x-student-id') || '').trim();
+  if (
+    claimedStudentId &&
+    authUser.role !== 'admin' &&
+    claimedStudentId !== authUser.id
+  ) {
+    throw new RlsViolationError(
+      'অ্যাক্সেস অনুমোদিত নয়: অন্য শিক্ষার্থীর আইডি দিয়ে রিকোয়েস্ট করা যাবে না।',
+      403,
+      'RLS_IDENTITY_MISMATCH'
+    );
+  }
+  return Object.freeze({
+    actorId: authUser.id,
+    actorRole: authUser.role,
+    actorEmail: authUser.email,
+    actorName: authUser.name || (authUser.role === 'admin' ? 'TRICK A4IF Admin' : 'Student'),
+    actorJti: authUser.jti,
+  });
+}
+
+function assertRlsOwnership(
+  rls: RlsPolicyContext,
+  rowOwnerId: string | undefined | null,
+  opts: { allowAdmin?: boolean; resourceName?: string } = {}
+): void {
+  if (rls.actorRole === 'admin' && opts.allowAdmin !== false) return;
+  const cleanOwner = String(rowOwnerId || '').trim();
+  if (!cleanOwner || !SAFE_ID_RE.test(cleanOwner) || cleanOwner !== rls.actorId) {
+    throw new RlsViolationError(
+      `অ্যাক্সেস অনুমোদিত নয়: ${opts.resourceName || 'এই রেকর্ডে'} প্রবেশাধিকার নেই।`,
+      403,
+      'RLS_ACCESS_DENIED'
+    );
+  }
+}
+
+function extractStudentIdentity(req: Request) {
+  const rls = enforceRlsContext(req);
   const rawSess = decodeHeaderValue(req.header('x-session-id') || req.body?.sessionId).slice(0, 64);
   const sessionId = SAFE_ID_RE.test(rawSess) ? rawSess : '';
-  if (!authUser || (authUser.role !== 'user' && authUser.role !== 'admin') || !SAFE_ID_RE.test(authUser.id)) {
-    throw new Error('Authenticated user context required');
-  }
   return {
-    studentId: authUser.id,
-    name: authUser.name || (authUser.role === 'admin' ? 'TRICK A4IF Admin' : 'Student'),
+    studentId: rls.actorId,
+    role: rls.actorRole,
+    name: rls.actorName,
     sessionId,
   };
 }
 
 function upsertLeaderboardStudent(opts: {
   studentId: string;
+  viewerRole?: AuthRole;
   name?: string;
   sessionId?: string;
   xpDelta?: number;
@@ -2682,9 +3047,12 @@ function upsertLeaderboardStudent(opts: {
     }
     rec.lastActiveAt = nowIso;
   }
-  writeJsonAtomicSync(LEADERBOARD_PATH, records);
+  writeJsonAtomicSync(LEADERBOARD_PATH, records, 0o600);
   broadcastLeaderboard();
-  return sortLeaderboard(records);
+  return sortLeaderboard(records, {
+    id: opts.studentId,
+    role: opts.viewerRole || (opts.studentId === 'admin' ? 'admin' : 'user'),
+  });
 }
 
 function detectLanguageAndVoice(text: string): { lang: string; voice: string } {
@@ -3103,6 +3471,11 @@ function resolveSafeLessonPath(filename: string, studentId = 'default-student'):
   const userDir = path.resolve(HTML_LESSONS_DIR, cleanOwner);
   const target = path.resolve(userDir, filename);
   if (path.dirname(target) !== userDir || !target.startsWith(`${userDir}${path.sep}`)) {
+    return null;
+  }
+  try {
+    assertNoSymlinkPath(target, HTML_LESSONS_DIR);
+  } catch {
     return null;
   }
   return target;
@@ -4763,6 +5136,8 @@ async function synthesizeGoogleTtsInMemory(text: string, lang = 'bn-BD'): Promis
     const timer = setTimeout(() => controller.abort(new Error('Google TTS request timed out')), 8000);
     try {
       const resp = await fetch(url, {
+        method: 'GET',
+        redirect: 'error',
         signal: controller.signal,
         headers: {
           'User-Agent':
@@ -4816,40 +5191,85 @@ function buildExpressApiApp() {
   loadLessonProgress();
 
   const app = express();
-  app.set('trust proxy', 1);
+  app.set('trust proxy', true);
   app.disable('x-powered-by');
   app.use((req: Request, res: Response, next: NextFunction) => {
     const reqOrigin = String(req.header('origin') || '').trim();
-    if (reqOrigin && ALLOWED_CORS_ORIGINS.has(reqOrigin.toLowerCase())) {
+    const isSameHostOrigin = (() => {
+      if (!reqOrigin) return false;
+      try {
+        const parsed = new URL(reqOrigin);
+        const hostCandidates = [req.header('host'), req.header('x-forwarded-host')]
+          .map((v) => String(v || '').split(',')[0].trim().toLowerCase())
+          .filter(Boolean);
+        return hostCandidates.some(
+          (h) => parsed.host.toLowerCase() === h || parsed.hostname.toLowerCase() === h.replace(/:\d+$/, '')
+        );
+      } catch {
+        return false;
+      }
+    })();
+
+    if (reqOrigin && (ALLOWED_CORS_ORIGINS.has(reqOrigin.toLowerCase()) || isSameHostOrigin)) {
       res.setHeader('Access-Control-Allow-Origin', reqOrigin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-Requested-With, X-Model-Filename, X-Model-Locked, X-Student-Name, X-Student-Id, X-Session-Id'
+        'Content-Type, Authorization, X-Firebase-Id-Token, X-Requested-With, X-Model-Filename, X-Model-Locked, X-Student-Name, X-Student-Id, X-Session-Id'
       );
       if (req.method.toUpperCase() === 'OPTIONS') {
         res.status(204).end();
         return;
       }
+    } else if (req.method.toUpperCase() === 'OPTIONS' && req.path.startsWith('/api/')) {
+      res.status(204).end();
+      return;
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader('Origin-Agent-Cluster', '?1');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
     res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
-    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     if (isRequestHttps(req)) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cache-Control', 'no-store');
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; frame-ancestors 'self' https://aistudio.google.com https://*.aistudio.google.com https://*.google.com https://*.googleusercontent.com https://*.scf.usercontent.goog; base-uri 'none'; form-action 'none'"
+      );
+    } else if (!req.path.endsWith('.glb') && !req.path.endsWith('.gltf')) {
+      res.setHeader(
+        'Content-Security-Policy',
+        [
+          "default-src 'self'",
+          "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://apis.google.com https://accounts.google.com https://www.gstatic.com",
+          "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+          "font-src 'self' data: https://fonts.gstatic.com",
+          "img-src 'self' data: blob: https:",
+          "media-src 'self' data: blob: mediastream:",
+          "connect-src 'self' blob: data: https: ws: wss:",
+          "frame-src 'self' https://accounts.google.com https://*.firebaseapp.com https://*.web.app",
+          "worker-src 'self' blob:",
+          "child-src 'self' blob:",
+          "object-src 'none'",
+          "base-uri 'self'",
+          "form-action 'self'",
+          "frame-ancestors 'self' https://aistudio.google.com https://*.aistudio.google.com https://*.google.com https://*.googleusercontent.com https://*.scf.usercontent.goog https://vercel.com https://*.vercel.app https://*.pages.dev",
+        ].join('; ')
+      );
     }
     next();
   });
   app.use(enforceGlobalRateLimit);
   app.use('/api/auth/login', express.json({ limit: '4kb' }));
-  app.use('/api/auth/firebase-admin', express.json({ limit: '4kb' }));
+  app.use('/api/auth/firebase-admin', express.json({ limit: '16kb' }));
   app.use(express.json({ limit: '1mb' }));
   app.use(enforceInputShield);
   app.use(enforceSameOriginCsrf);
@@ -4857,10 +5277,29 @@ function buildExpressApiApp() {
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      service: 'TRICK A4IF CYBER TEAM — 3D Live HTML5 AI Tutor',
+      service: 'TRICK A4IF CYBER TEAM — 3D Live HTML5 Tutor',
       firebaseProjectId: FIREBASE_PROJECT_ID || null,
       hasSessionSecretEnv: Boolean((process.env.SESSION_SECRET || '').trim().length >= 16),
       hostingRuntime: process.env.VERCEL === '1' ? 'vercel-serverless' : 'node-server',
+      timestamp: Date.now(),
+    });
+  });
+
+  app.get('/api/app-version', (_req: Request, res: Response) => {
+    const isProductionServerless =
+      process.env.VERCEL === '1' || process.env.NODE_ENV === 'production';
+    const deterministicBoot =
+      process.env.VERCEL_DEPLOYMENT_ID ||
+      process.env.VERCEL_GIT_COMMIT_SHA ||
+      process.env.CF_PAGES_COMMIT_SHA ||
+      'production';
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.json({
+      ok: true,
+      devMode: !isProductionServerless,
+      bootId: isProductionServerless ? deterministicBoot : APP_BOOT_ID,
+      codeStamp: isProductionServerless ? deterministicBoot : getWorkspaceCodeStamp(),
       timestamp: Date.now(),
     });
   });
@@ -4897,6 +5336,7 @@ function buildExpressApiApp() {
       return;
     }
     const targetPath = path.resolve(UPLOADS_DIR, meta.storedFile);
+    assertNoSymlinkPath(targetPath, UPLOADS_DIR);
     if (!targetPath.startsWith(`${path.resolve(UPLOADS_DIR)}${path.sep}`) || !fs.existsSync(targetPath)) {
       res.status(404).json({ detail: '3D মডেল ফাইল পাওয়া যায়নি।' });
       return;
@@ -4944,9 +5384,11 @@ function buildExpressApiApp() {
       const prev = loadGlobalModelMeta();
 
       fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+      assertNoSymlinkPath(UPLOADS_DIR, DATA_DIR);
       for (const oldName of ['global_model.glb', 'global_model.gltf']) {
         if (oldName !== storedFile) {
           const oldPath = path.resolve(UPLOADS_DIR, oldName);
+          assertNoSymlinkPath(oldPath, UPLOADS_DIR);
           if (fs.existsSync(oldPath)) {
             try {
               fs.unlinkSync(oldPath);
@@ -4958,8 +5400,9 @@ function buildExpressApiApp() {
       }
 
       const targetPath = path.resolve(UPLOADS_DIR, storedFile);
+      assertNoSymlinkPath(targetPath, UPLOADS_DIR);
       const tmpModelPath = `${targetPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      fs.writeFileSync(tmpModelPath, bodyBuf);
+      fs.writeFileSync(tmpModelPath, bodyBuf, { mode: 0o600 });
       fs.renameSync(tmpModelPath, targetPath);
 
       const lockHeader = String(req.header('x-model-locked') || req.query?.locked || 'true').toLowerCase();
@@ -5236,10 +5679,21 @@ function buildExpressApiApp() {
 
   app.get('/api/auth/me', requireAuth, (req: Request, res: Response) => {
     const authUser = (req as AuthenticatedRequest).authUser!;
+    const currentRawToken = extractRequestToken(req);
     const store = loadAuthStore();
     if (authUser.role === 'admin') {
+      const issuedToken =
+        currentRawToken && verifyAuthToken(currentRawToken)
+          ? currentRawToken
+          : signAuthToken({
+              sub: 'admin',
+              role: 'admin',
+              email: ALLOWED_ADMIN_EMAIL,
+              ver: 1,
+            });
       res.json({
         authenticated: true,
+        token: issuedToken,
         user: {
           id: 'admin',
           role: 'admin' as AuthRole,
@@ -5259,6 +5713,7 @@ function buildExpressApiApp() {
     const progress = loadLessonProgress(user.id);
     res.json({
       authenticated: true,
+      token: currentRawToken || undefined,
       user: {
         id: user.id,
         role: 'user' as AuthRole,
@@ -6138,7 +6593,9 @@ function buildExpressApiApp() {
       return;
     }
 
+    const rls = enforceRlsContext(req);
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'ব্যক্তিগত API কনফিগারেশন' });
     const list = normalizePersonalProviderList(progress.personalProviders, id.studentId);
     const idx = list.findIndex((p) => p.id === providerId && p.ownerUserId === id.studentId);
     if (idx === -1) {
@@ -6146,6 +6603,7 @@ function buildExpressApiApp() {
       return;
     }
     const target = list[idx];
+    assertRlsOwnership(rls, target.ownerUserId, { resourceName: 'API Key' });
 
     if (typeof req.body?.enabled === 'boolean') {
       target.enabled = req.body.enabled;
@@ -6308,8 +6766,10 @@ function buildExpressApiApp() {
   });
 
   app.get('/api/progress', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'লার্নিং প্রগ্রেস' });
     res.json({
       ...progress,
       personalProviders: undefined,
@@ -6388,6 +6848,7 @@ function buildExpressApiApp() {
 
     const leaderboardEntries = upsertLeaderboardStudent({
       studentId: id.studentId,
+      viewerRole: id.role,
       name,
       sessionId: id.sessionId,
       modulesCompleted: progress.completedModules.length,
@@ -6492,6 +6953,7 @@ function buildExpressApiApp() {
 
     const leaderboardEntries = upsertLeaderboardStudent({
       studentId: id.studentId,
+      viewerRole: id.role,
       name: progress.studentProfile?.name || id.name,
       sessionId: id.sessionId,
       xpDelta,
@@ -6587,6 +7049,7 @@ function buildExpressApiApp() {
     saveLessonProgress(progress, id.studentId);
     const leaderboardEntries = upsertLeaderboardStudent({
       studentId: id.studentId,
+      viewerRole: id.role,
       name: progress.studentProfile?.name || id.name,
       sessionId: id.sessionId,
       currentLevel: progress.currentLevel,
@@ -6882,6 +7345,7 @@ function buildExpressApiApp() {
     saveLessonProgress(progress, id.studentId);
     const leaderboardEntries = upsertLeaderboardStudent({
       studentId: id.studentId,
+      viewerRole: id.role,
       name: progress.studentProfile?.name || id.name,
       sessionId: id.sessionId,
       xpDelta,
@@ -6941,6 +7405,7 @@ function buildExpressApiApp() {
     saveLessonProgress(progress, id.studentId);
     const leaderboardEntries = upsertLeaderboardStudent({
       studentId: id.studentId,
+      viewerRole: id.role,
       name: progress.studentProfile?.name || id.name,
       sessionId: id.sessionId,
       xpDelta,
@@ -7191,6 +7656,7 @@ function buildExpressApiApp() {
     saveLessonProgress(progress, id.studentId);
     upsertLeaderboardStudent({
       studentId: id.studentId,
+      viewerRole: id.role,
       name: prev.studentProfile?.name || id.name,
       sessionId: `${id.sessionId || 'session'}-${Date.now()}`,
       currentLevel: 0,
@@ -7198,8 +7664,14 @@ function buildExpressApiApp() {
     res.json({ ...progress, personalProviders: undefined, pendingQuizzes: undefined, pendingIqTests: undefined });
   });
 
-  app.get('/api/leaderboard', requireAuth, (_req: Request, res: Response) => {
-    res.json({ entries: sortLeaderboard(loadLeaderboardRaw()) });
+  app.get('/api/leaderboard', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
+    res.json({
+      entries: sortLeaderboard(loadLeaderboardRaw(), {
+        id: rls.actorId,
+        role: rls.actorRole,
+      }),
+    });
   });
 
   app.post('/api/leaderboard/sync', requireAuth, (req: Request, res: Response) => {
@@ -7207,6 +7679,7 @@ function buildExpressApiApp() {
     const progress = loadLessonProgress(id.studentId);
     const entries = upsertLeaderboardStudent({
       studentId: id.studentId,
+      viewerRole: id.role,
       name: progress.studentProfile?.name || id.name,
       sessionId: id.sessionId,
       modulesCompleted: progress.completedModules.length,
@@ -7217,13 +7690,28 @@ function buildExpressApiApp() {
   });
 
   app.get('/api/leaderboard/stream', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
-    leaderboardStreamClients.add(res);
-    const initial = sortLeaderboard(loadLeaderboardRaw());
+    const initial = sortLeaderboard(loadLeaderboardRaw(), {
+      id: rls.actorId,
+      role: rls.actorRole,
+    });
+    if (process.env.VERCEL === '1') {
+      res.write(`retry: 15000\nevent: leaderboard\ndata: ${JSON.stringify({ entries: initial })}\n\n`);
+      res.end();
+      return;
+    }
+
+    const client: LeaderboardStreamClient = {
+      res,
+      userId: rls.actorId,
+      role: rls.actorRole,
+    };
+    leaderboardStreamClients.add(client);
     res.write(`event: leaderboard\ndata: ${JSON.stringify({ entries: initial })}\n\n`);
 
     const pingTimer = setInterval(() => {
@@ -7231,13 +7719,13 @@ function buildExpressApiApp() {
         res.write(': ping\n\n');
       } catch {
         clearInterval(pingTimer);
-        leaderboardStreamClients.delete(res);
+        leaderboardStreamClients.delete(client);
       }
     }, 25000);
 
     res.on('close', () => {
       clearInterval(pingTimer);
-      leaderboardStreamClients.delete(res);
+      leaderboardStreamClients.delete(client);
     });
   });
 
@@ -7565,7 +8053,7 @@ function buildExpressApiApp() {
 
   const finalizeChatTurn = (
     ctx: {
-      id: { studentId: string; name: string; sessionId: string };
+      id: { studentId: string; role?: AuthRole; name: string; sessionId: string };
       userText: string;
       isProfileIntro: boolean;
       isClassroomEntry: boolean;
@@ -7827,6 +8315,7 @@ function buildExpressApiApp() {
     saveLessonProgress(progress, id.studentId);
     const leaderboardEntries = upsertLeaderboardStudent({
       studentId: id.studentId,
+      viewerRole: id.role,
       name: progress.studentProfile?.name || id.name,
       sessionId: id.sessionId,
       xpDelta: progress.classStarted ? 10 : 0,
@@ -8404,6 +8893,7 @@ function buildExpressApiApp() {
     saveLessonProgress(progress, id.studentId);
     const leaderboardEntries = upsertLeaderboardStudent({
       studentId: id.studentId,
+      viewerRole: id.role,
       name: progress.studentProfile?.name || id.name,
       sessionId: id.sessionId,
       xpDelta: xpEarned,
@@ -8450,6 +8940,7 @@ function buildExpressApiApp() {
     saveLessonProgress(progress, id.studentId);
     const leaderboardEntries = upsertLeaderboardStudent({
       studentId: id.studentId,
+      viewerRole: id.role,
       name: progress.studentProfile?.name || id.name,
       sessionId: id.sessionId,
       xpDelta,
@@ -8508,6 +8999,30 @@ function buildExpressApiApp() {
     res.status(404).json({ detail: 'API endpoint not found.', code: 'API_NOT_FOUND' });
   });
 
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    if (err instanceof RlsViolationError) {
+      res.status(err.statusCode).json({ detail: err.message, code: err.code });
+      return;
+    }
+    if (
+      err &&
+      typeof err === 'object' &&
+      'type' in err &&
+      (err as { type?: string }).type === 'entity.parse.failed'
+    ) {
+      res.status(400).json({ detail: 'অবৈধ JSON রিকোয়েস্ট বডি।', code: 'MALFORMED_JSON' });
+      return;
+    }
+    res.status(500).json({
+      detail: 'অভ্যন্তরীণ সার্ভার ত্রুটি ঘটেছে।',
+      code: 'INTERNAL_SERVER_ERROR',
+    });
+  });
+
   return app;
 }
 
@@ -8533,6 +9048,14 @@ async function startServer() {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
+    });
+    activeViteDevServer = vite;
+    getWorkspaceCodeStamp(true);
+    app.use((req: Request, _res: Response, next: NextFunction) => {
+      if (req.method === 'GET' && !req.path.startsWith('/api/') && (req.path === '/' || req.path.endsWith('.html'))) {
+        getWorkspaceCodeStamp();
+      }
+      next();
     });
     app.use(vite.middlewares);
   }

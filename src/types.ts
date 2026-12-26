@@ -343,6 +343,7 @@ export interface ModuleCategoryMeta {
 
 export interface LeaderboardEntry {
   studentId: string;
+  isSelf?: boolean;
   name: string;
   totalXp: number;
   sessionsCount: number;

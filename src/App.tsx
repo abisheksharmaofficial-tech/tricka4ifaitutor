@@ -5919,6 +5919,30 @@ function saveStoredAuthToken(token: string): void {
   }
 }
 
+async function safeReadApiJson(res: Response): Promise<{ data: Record<string, unknown>; isHtml: boolean }> {
+  const ct = String(res.headers.get('content-type') || '').toLowerCase();
+  const text = await res.text().catch(() => '');
+  if (!text.trim()) return { data: {}, isHtml: false };
+  const looksHtml =
+    ct.includes('text/html') || /^\s*<(?:!doctype|html|head|body)\b/i.test(text);
+  if (looksHtml) {
+    return {
+      isHtml: true,
+      data: {
+        code: 'API_HTML_RESPONSE',
+        detail:
+          'সার্ভার থেকে JSON-এর বদলে HTML পেজ পাওয়া গেছে। Cloudflare-এ API_BACKEND_URL সেট করা না থাকলে বা /api/* SPA ফলোব্যাক হলে এমন হয়।',
+      },
+    };
+  }
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    return { data: parsed && typeof parsed === 'object' ? parsed : {}, isHtml: false };
+  } catch {
+    return { data: {}, isHtml: false };
+  }
+}
+
 function AppShell() {
   const [authStatusLoading, setAuthStatusLoading] = useState(true);
   const [authToken, setAuthToken] = useState<string>(() => readStoredAuthToken());
@@ -5942,10 +5966,10 @@ function AppShell() {
             },
             body: JSON.stringify({ idToken: redirectResult.idToken }),
           });
-          const fbData = await fbRes.json().catch(() => ({}));
-          if (!fbRes.ok || !fbData?.user) {
-            const errCode = fbData?.code ? ` [${fbData.code}]` : '';
-            const errDetail = fbData?.detail || fbData?.error || `HTTP ${fbRes.status}`;
+          const { data: fbData, isHtml: fbHtml } = await safeReadApiJson(fbRes);
+          if (!fbRes.ok || fbHtml || !fbData?.user) {
+            const errCode = fbData?.code ? ` [${String(fbData.code)}]` : '';
+            const errDetail = String(fbData?.detail || fbData?.error || `HTTP ${fbRes.status}`);
             throw new Error(`অ্যাডমিন গুগল যাচাই ব্যর্থ হয়েছে${errCode}: ${errDetail}`);
           }
           const nextTok = String(fbData.token || '__cookie__');
@@ -5956,8 +5980,13 @@ function AppShell() {
               'X-Firebase-Id-Token': redirectResult.idToken,
             },
           });
-          const meVerifyData = await meVerifyRes.json().catch(() => ({}));
-          if (meVerifyRes.ok && meVerifyData?.user && meVerifyData?.authenticated !== false) {
+          const { data: meVerifyData, isHtml: meHtml } = await safeReadApiJson(meVerifyRes);
+          if (
+            meVerifyRes.ok &&
+            !meHtml &&
+            meVerifyData?.user &&
+            meVerifyData?.authenticated !== false
+          ) {
             const verifiedTok = String(meVerifyData.token || nextTok);
             setAuthToken(verifiedTok);
             saveStoredAuthToken(verifiedTok);
@@ -5965,8 +5994,8 @@ function AppShell() {
             setAuthNotice('');
             return;
           }
-          const meCode = meVerifyData?.code ? ` [${meVerifyData.code}]` : '';
-          const meDetail = meVerifyData?.detail || meVerifyData?.error || `HTTP ${meVerifyRes.status}`;
+          const meCode = meVerifyData?.code ? ` [${String(meVerifyData.code)}]` : '';
+          const meDetail = String(meVerifyData?.detail || meVerifyData?.error || `HTTP ${meVerifyRes.status}`);
           throw new Error(`অ্যাডমিন সেশন যাচাই ব্যর্থ হয়েছে${meCode}: ${meDetail}`);
         }
       } catch (redirectErr) {
@@ -5986,8 +6015,8 @@ function AppShell() {
         credentials: 'include',
         headers: hdrs,
       });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data?.user && data?.authenticated !== false) {
+      const { data, isHtml } = await safeReadApiJson(res);
+      if (res.ok && !isHtml && data?.user && data?.authenticated !== false) {
         const nextTok = String(data.token || storedTok || '__cookie__');
         setAuthToken(nextTok);
         saveStoredAuthToken(nextTok);
@@ -6008,8 +6037,8 @@ function AppShell() {
           },
           body: JSON.stringify({ idToken: freshFbTok }),
         });
-        const fbData = await fbRes.json().catch(() => ({}));
-        if (fbRes.ok && fbData?.user && fbData?.token) {
+        const { data: fbData, isHtml: fbRecoveryHtml } = await safeReadApiJson(fbRes);
+        if (fbRes.ok && !fbRecoveryHtml && fbData?.user && fbData?.token) {
           const recoveredTok = String(fbData.token);
           setAuthToken(recoveredTok);
           saveStoredAuthToken(recoveredTok);
@@ -6017,9 +6046,9 @@ function AppShell() {
           setAuthNotice('');
           return;
         }
-        if (fbRes.status >= 400) {
-          const fbCode = fbData?.code ? ` [${fbData.code}]` : '';
-          const fbDetail = fbData?.detail || fbData?.error || `HTTP ${fbRes.status}`;
+        if (fbRes.status >= 400 || fbRecoveryHtml) {
+          const fbCode = fbData?.code ? ` [${String(fbData.code)}]` : '';
+          const fbDetail = String(fbData?.detail || fbData?.error || `HTTP ${fbRes.status}`);
           redirectNotice = redirectNotice || `অ্যাডমিন সেশন পুনরুদ্ধার ব্যর্থ${fbCode}: ${fbDetail}`;
         }
       }
@@ -6029,9 +6058,11 @@ function AppShell() {
       setAuthUser(null);
       if (redirectNotice) {
         setAuthNotice(redirectNotice);
+      } else if (isHtml) {
+        setAuthNotice(String(data.detail || 'API সার্ভারের সাথে সংযোগ পাওয়া যায়নি [API_HTML_RESPONSE]।'));
       } else if (res.status >= 500) {
-        const errCode = data?.code ? ` [${data.code}]` : '';
-        const errDetail = data?.detail || data?.error || `HTTP ${res.status}`;
+        const errCode = data?.code ? ` [${String(data.code)}]` : '';
+        const errDetail = String(data?.detail || data?.error || `HTTP ${res.status}`);
         setAuthNotice(`সার্ভার ত্রুটি${errCode}: ${errDetail}`);
       } else if (res.status === 403 && data?.detail) {
         setAuthNotice(String(data.detail));

@@ -44,6 +44,7 @@ import {
 } from 'lucide-react';
 import type {
   ActiveProviderStatus,
+  AdminAccountSummary,
   AdminConnectedApiMonitorRow,
   AdminOverviewStats,
   AdminUserDetail,
@@ -161,6 +162,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const adminToolsRef = useRef<HTMLDivElement | null>(null);
   const [deployGuideOpen, setDeployGuideOpen] = useState(false);
 
+  // Admin Accounts Manager State
+  const [adminAccountsModalOpen, setAdminAccountsModalOpen] = useState(false);
+  const [adminAccounts, setAdminAccounts] = useState<AdminAccountSummary[]>([]);
+  const [loadingAdminAccounts, setLoadingAdminAccounts] = useState(false);
+  const [newAdminName, setNewAdminName] = useState('');
+  const [newAdminEmail, setNewAdminEmail] = useState('');
+  const [newAdminPassword, setNewAdminPassword] = useState('');
+  const [showNewAdminPass, setShowNewAdminPass] = useState(false);
+  const [savingAdminAccount, setSavingAdminAccount] = useState(false);
+  const [adminAccountsError, setAdminAccountsError] = useState('');
+
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
       if (adminToolsRef.current && !adminToolsRef.current.contains(e.target as Node)) {
@@ -171,6 +183,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (e.key === 'Escape') {
         setAdminToolsOpen(false);
         setDeployGuideOpen(false);
+        setAdminAccountsModalOpen(false);
       }
     };
     document.addEventListener('mousedown', handleOutside);
@@ -843,6 +856,85 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const loadAdminAccounts = useCallback(async () => {
+    setLoadingAdminAccounts(true);
+    setAdminAccountsError('');
+    try {
+      const res = await adminFetch('/api/admin/admins');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'অ্যাডমিন তালিকা লোড করা যায়নি।');
+      }
+      setAdminAccounts(Array.isArray(data.admins) ? (data.admins as AdminAccountSummary[]) : []);
+    } catch (err) {
+      setAdminAccountsError(
+        err instanceof Error ? err.message : 'অ্যাডমিন তালিকা লোড করা যায়নি।'
+      );
+    } finally {
+      setLoadingAdminAccounts(false);
+    }
+  }, [adminFetch]);
+
+  const handleCreateAdminAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminAccountsError('');
+    const cleanEmail = newAdminEmail.trim().toLowerCase();
+    const cleanName = newAdminName.trim() || 'TRICK A4IF Admin';
+    if (!cleanEmail || !newAdminPassword) {
+      setAdminAccountsError('নতুন অ্যাডমিনের ইমেইল ও পাসওয়ার্ড দিন।');
+      return;
+    }
+    setSavingAdminAccount(true);
+    try {
+      const res = await adminFetch('/api/admin/admins', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: cleanName,
+          email: cleanEmail,
+          password: newAdminPassword,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'নতুন অ্যাডমিন তৈরি করা যায়নি।');
+      }
+      setNewAdminName('');
+      setNewAdminEmail('');
+      setNewAdminPassword('');
+      showToast(`নতুন অ্যাডমিন (${cleanEmail}) সফলভাবে তৈরি হয়েছে!`);
+      await loadAdminAccounts();
+    } catch (err) {
+      setAdminAccountsError(
+        err instanceof Error ? err.message : 'অ্যাডমিন অ্যাকাউন্ট তৈরি করা যায়নি।'
+      );
+    } finally {
+      setSavingAdminAccount(false);
+    }
+  };
+
+  const handleDeleteAdminAccount = async (adminId: string, adminEmail: string) => {
+    setAdminAccountsError('');
+    setSavingAdminAccount(true);
+    try {
+      const res = await adminFetch(`/api/admin/admins/${encodeURIComponent(adminId)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'অ্যাডমিন রিমুভ করা যায়নি।');
+      }
+      showToast(`অ্যাডমিন (${adminEmail}) রিমুভ করা হয়েছে।`);
+      await loadAdminAccounts();
+    } catch (err) {
+      setAdminAccountsError(
+        err instanceof Error ? err.message : 'অ্যাডমিন রিমুভ ব্যর্থ হয়েছে।'
+      );
+    } finally {
+      setSavingAdminAccount(false);
+    }
+  };
+
   const handleAdminLogout = () => {
     void signOutFirebaseAdmin();
     onLogout();
@@ -1024,6 +1116,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 >
                   <RefreshCw className={`h-4 w-4 text-cyan-400 ${loading ? 'animate-spin' : ''}`} />
                   <span>ডেটা রিফ্রেশ করুন</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setAdminToolsOpen(false);
+                    setAdminAccountsModalOpen(true);
+                    void loadAdminAccounts();
+                  }}
+                  className="flex min-h-[42px] w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold text-indigo-200 hover:bg-indigo-500/15"
+                >
+                  <ShieldCheck className="h-4 w-4 text-indigo-400" />
+                  <span>অ্যাডমিন অ্যাকাউন্ট পরিচালনা</span>
                 </button>
 
                 <button
@@ -3028,6 +3134,179 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               >
                 ঠিক আছে
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ADMIN ACCOUNTS CREATION & MANAGEMENT MODAL */}
+      {adminAccountsModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="অ্যাডমিন অ্যাকাউন্ট তৈরি ও পরিচালনা"
+          onClick={() => {
+            if (!savingAdminAccount) setAdminAccountsModalOpen(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl overflow-hidden rounded-3xl border border-indigo-500/30 bg-[#0B101C] shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-white/[0.08] px-5 py-4">
+              <div className="flex items-center gap-2.5">
+                <ShieldCheck className="h-5 w-5 text-indigo-400" />
+                <div>
+                  <h3 className="font-display text-sm font-bold text-slate-100">
+                    অ্যাডমিন অ্যাকাউন্ট তৈরি ও পরিচালনা
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    নতুন অ্যাডমিন অ্যাকাউন্ট যোগ করলে তারা Google Sign-In এবং ইমেইল-পাসওয়ার্ড উভয় মাধ্যমেই লগইন করতে পারবে
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={savingAdminAccount}
+                onClick={() => setAdminAccountsModalOpen(false)}
+                className="rounded-lg border border-white/[0.1] bg-[#141A29] p-1.5 text-slate-400 hover:text-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="max-h-[75vh] space-y-4 overflow-y-auto p-5 text-xs">
+              {adminAccountsError && (
+                <div className="flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-200">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  <span>{adminAccountsError}</span>
+                </div>
+              )}
+
+              <form
+                onSubmit={(e) => void handleCreateAdminAccount(e)}
+                className="space-y-3 rounded-2xl border border-indigo-500/25 bg-indigo-500/[0.06] p-4"
+              >
+                <div className="flex items-center gap-2 font-bold text-indigo-200">
+                  <Plus className="h-4 w-4 text-indigo-400" />
+                  <span>নতুন অ্যাডমিন অ্যাকাউন্ট তৈরি করুন</span>
+                </div>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <input
+                    type="text"
+                    required
+                    maxLength={60}
+                    placeholder="অ্যাডমিনের নাম"
+                    value={newAdminName}
+                    onChange={(e) => setNewAdminName(e.target.value)}
+                    className="rounded-xl border border-white/[0.1] bg-[#060911] px-3 py-2 text-xs text-slate-100 outline-none focus:border-indigo-400"
+                  />
+                  <input
+                    type="email"
+                    required
+                    placeholder="admin@example.com"
+                    value={newAdminEmail}
+                    onChange={(e) => setNewAdminEmail(e.target.value)}
+                    className="rounded-xl border border-white/[0.1] bg-[#060911] px-3 py-2 text-xs text-slate-100 outline-none focus:border-indigo-400"
+                  />
+                  <div className="flex items-center gap-1.5 rounded-xl border border-white/[0.1] bg-[#060911] px-3 py-2 focus-within:border-indigo-400">
+                    <input
+                      type={showNewAdminPass ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      placeholder="শক্তিশালী পাসওয়ার্ড (৮+)"
+                      value={newAdminPassword}
+                      onChange={(e) => setNewAdminPassword(e.target.value)}
+                      className="w-full bg-transparent text-xs text-slate-100 outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewAdminPass((v) => !v)}
+                      className="text-slate-400 hover:text-slate-200"
+                      aria-label="Toggle new admin password"
+                    >
+                      {showNewAdminPass ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={savingAdminAccount}
+                    className="btn-glossy inline-flex items-center gap-1.5 rounded-xl bg-indigo-500 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-400 disabled:opacity-55"
+                  >
+                    {savingAdminAccount ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <UserPlus className="h-3.5 w-3.5" />
+                    )}
+                    <span>নতুন অ্যাডমিন যোগ করুন</span>
+                  </button>
+                </div>
+              </form>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs font-bold text-slate-200">
+                  <span>নিবন্ধিত অ্যাডমিন অ্যাকাউন্ট ({adminAccounts.length})</span>
+                  <button
+                    type="button"
+                    disabled={loadingAdminAccounts}
+                    onClick={() => void loadAdminAccounts()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#141A29] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${loadingAdminAccounts ? 'animate-spin' : ''}`} />
+                    <span>রিফ্রেশ</span>
+                  </button>
+                </div>
+
+                {loadingAdminAccounts ? (
+                  <div className="flex items-center justify-center gap-2 py-8 text-xs text-slate-400">
+                    <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+                    <span>অ্যাডমিন তালিকা লোড হচ্ছে...</span>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {adminAccounts.map((adm) => (
+                      <div
+                        key={adm.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#060911] px-3.5 py-2.5"
+                      >
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-slate-100">{adm.name}</span>
+                            {adm.isPrimaryOwner && (
+                              <span className="rounded-md border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                                Primary Owner
+                              </span>
+                            )}
+                            {adm.isCurrentAdmin && (
+                              <span className="rounded-md border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                                আপনি
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 font-mono-tabular text-[11px] text-slate-400">
+                            {adm.email} · তৈরি: {formatDateBn(adm.createdAt)} · উৎস: {adm.createdBy}
+                          </div>
+                        </div>
+
+                        {!adm.isPrimaryOwner && !adm.isCurrentAdmin && (
+                          <button
+                            type="button"
+                            disabled={savingAdminAccount}
+                            onClick={() => void handleDeleteAdminAccount(adm.id, adm.email)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>রিমুভ</span>
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>

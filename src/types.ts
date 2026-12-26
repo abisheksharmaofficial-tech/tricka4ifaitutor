@@ -457,3 +457,14 @@ export interface AdminOverviewStats {
   totalUserActiveApis?: number;
 }
 
+export interface AdminAccountSummary {
+  id: string;
+  name: string;
+  email: string;
+  isPrimaryOwner: boolean;
+  isCurrentAdmin?: boolean;
+  createdAt: string;
+  createdBy: string;
+  activeSessionsCount: number;
+}
+

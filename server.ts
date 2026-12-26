@@ -5,14 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import {
-  initializeApp as initializeFirebaseAdminApp,
-  getApps as getFirebaseAdminApps,
-  getApp as getFirebaseAdminApp,
-  cert as firebaseAdminCert,
-  type App as FirebaseAdminApp,
-} from 'firebase-admin/app';
-import { getAuth as getFirebaseAdminAuth } from 'firebase-admin/auth';
+import type { App as FirebaseAdminApp } from 'firebase-admin/app';
 import WebSocket from 'ws';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -208,28 +201,40 @@ function loadFirebaseProjectId(): string | undefined {
       // Try next config path
     }
   }
-  return process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT || undefined;
+  return (
+    process.env.GOOGLE_CLOUD_PROJECT ||
+    process.env.GCLOUD_PROJECT ||
+    'plexiform-motif-jl37k'
+  );
 }
 
 const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
 
 interface FirebaseAdminState {
   app: FirebaseAdminApp | null;
+  getAuth: ((app: FirebaseAdminApp) => {
+    verifyIdToken: (
+      token: string
+    ) => Promise<{ uid: string; email?: string; email_verified?: boolean }>;
+  }) | null;
   ready: boolean;
   error: string | null;
 }
 
 let cachedFirebaseAdminState: FirebaseAdminState | null = null;
 
-function getSafeFirebaseAdminState(): FirebaseAdminState {
-  if (cachedFirebaseAdminState?.ready && cachedFirebaseAdminState.app) {
+async function getSafeFirebaseAdminState(): Promise<FirebaseAdminState> {
+  if (cachedFirebaseAdminState?.ready && cachedFirebaseAdminState.app && cachedFirebaseAdminState.getAuth) {
     return cachedFirebaseAdminState;
   }
   try {
-    const existingApps = getFirebaseAdminApps();
+    const fbAppMod = await import('firebase-admin/app');
+    const fbAuthMod = await import('firebase-admin/auth');
+    const existingApps = fbAppMod.getApps();
     if (existingApps.length > 0) {
       cachedFirebaseAdminState = {
-        app: getFirebaseAdminApp(),
+        app: fbAppMod.getApp(),
+        getAuth: fbAuthMod.getAuth,
         ready: true,
         error: null,
       };
@@ -247,15 +252,15 @@ function getSafeFirebaseAdminState(): FirebaseAdminState {
         if (parsed.client_email && parsed.private_key) {
           const normalizedKey = parsed.private_key.replace(/\\n/g, '\n');
           const projectId = parsed.project_id || FIREBASE_PROJECT_ID;
-          const app = initializeFirebaseAdminApp({
-            credential: firebaseAdminCert({
+          const app = fbAppMod.initializeApp({
+            credential: fbAppMod.cert({
               projectId,
               clientEmail: parsed.client_email,
               privateKey: normalizedKey,
             }),
             ...(projectId ? { projectId } : {}),
           });
-          cachedFirebaseAdminState = { app, ready: true, error: null };
+          cachedFirebaseAdminState = { app, getAuth: fbAuthMod.getAuth, ready: true, error: null };
           return cachedFirebaseAdminState;
         }
       } catch (saErr) {
@@ -267,30 +272,30 @@ function getSafeFirebaseAdminState(): FirebaseAdminState {
     const envPrivateKey = (process.env.FIREBASE_PRIVATE_KEY || '').trim();
     if (envClientEmail && envPrivateKey) {
       try {
-        const app = initializeFirebaseAdminApp({
-          credential: firebaseAdminCert({
+        const app = fbAppMod.initializeApp({
+          credential: fbAppMod.cert({
             projectId: FIREBASE_PROJECT_ID,
             clientEmail: envClientEmail,
             privateKey: envPrivateKey.replace(/\\n/g, '\n'),
           }),
           ...(FIREBASE_PROJECT_ID ? { projectId: FIREBASE_PROJECT_ID } : {}),
         });
-        cachedFirebaseAdminState = { app, ready: true, error: null };
+        cachedFirebaseAdminState = { app, getAuth: fbAuthMod.getAuth, ready: true, error: null };
         return cachedFirebaseAdminState;
       } catch (credErr) {
         console.error('[FIREBASE_ADMIN_INIT] Invalid FIREBASE_CLIENT_EMAIL/FIREBASE_PRIVATE_KEY, falling back to projectId:', credErr);
       }
     }
 
-    const app = initializeFirebaseAdminApp(
+    const app = fbAppMod.initializeApp(
       FIREBASE_PROJECT_ID ? { projectId: FIREBASE_PROJECT_ID } : undefined
     );
-    cachedFirebaseAdminState = { app, ready: true, error: null };
+    cachedFirebaseAdminState = { app, getAuth: fbAuthMod.getAuth, ready: true, error: null };
     return cachedFirebaseAdminState;
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Firebase Admin initialization failed';
     console.error('[FIREBASE_ADMIN_INIT]', err);
-    cachedFirebaseAdminState = { app: null, ready: false, error: msg };
+    cachedFirebaseAdminState = { app: null, getAuth: null, ready: false, error: msg };
     return cachedFirebaseAdminState;
   }
 }
@@ -2134,9 +2139,14 @@ type AuthRole = 'admin' | 'user';
 type SubscriptionEffectiveStatus = 'active' | 'paused' | 'expired';
 
 interface AdminAccountRecord {
+  id: string;
+  name: string;
   email: string;
   passwordHash: string;
   tokenVersion: number;
+  activeSessions: DeviceSessionRecord[];
+  createdAt: string;
+  createdBy?: string;
   updatedAt: string;
 }
 
@@ -2170,6 +2180,7 @@ interface ManagedUserRecord {
 
 interface AuthStore {
   admin: AdminAccountRecord | null;
+  admins?: AdminAccountRecord[];
   users: ManagedUserRecord[];
 }
 
@@ -2296,12 +2307,71 @@ function clearAuthFailures(bucketKey: string): void {
   authRateBuckets.delete(bucketKey);
 }
 
+const VIOLATION_WINDOW_MS = 2 * 60 * 1000;
+const VIOLATION_BAN_MS = 5 * 60 * 1000;
+const MAX_VIOLATIONS_BEFORE_BAN = 6;
+const ipViolationBuckets = new Map<string, number[]>();
+const ipBanMap = new Map<string, number>();
+
+function recordSecurityViolation(clientIp: string, weight = 1): void {
+  if (!clientIp || clientIp === 'unknown') return;
+  const now = Date.now();
+  pruneMapIfOversized(ipViolationBuckets, VIOLATION_WINDOW_MS);
+  const stamps = (ipViolationBuckets.get(clientIp) || []).filter((ts) => now - ts < VIOLATION_WINDOW_MS);
+  for (let i = 0; i < Math.max(1, weight); i++) {
+    stamps.push(now);
+  }
+  ipViolationBuckets.set(clientIp, stamps);
+  if (stamps.length >= MAX_VIOLATIONS_BEFORE_BAN) {
+    if (ipBanMap.size >= MAX_RATE_BUCKET_KEYS) {
+      const firstKey = ipBanMap.keys().next().value;
+      if (firstKey) ipBanMap.delete(firstKey);
+    }
+    ipBanMap.set(clientIp, now + VIOLATION_BAN_MS);
+  }
+}
+
+function getIpBanRemainingSec(clientIp: string): number {
+  const until = ipBanMap.get(clientIp);
+  if (!until) return 0;
+  const remaining = until - Date.now();
+  if (remaining <= 0) {
+    ipBanMap.delete(clientIp);
+    return 0;
+  }
+  return Math.ceil(remaining / 1000);
+}
+
+const AUTOMATED_SCANNER_UA_RE =
+  /(?:\bsqlmap\b|\bnikto\b|\bacunetix\b|\bnuclei\b|\bhavij\b|\bcommix\b|\bburpsuite\b|\bnessus\b|\bmetasploit\b|\bhydra\b|\bdirbuster\b|\bgobuster\b|\bwpscan\b|\bmasscan\b|\bzgrab\b|\bnetsparker\b)/i;
+
 function enforceGlobalRateLimit(req: Request, res: Response, next: NextFunction): void {
   if (!req.path.startsWith('/api/') || req.path === '/api/health' || req.path === '/api/app-version') {
     next();
     return;
   }
   const clientIp = getClientIp(req);
+  const ua = String(req.header('user-agent') || '').slice(0, 400);
+  if (AUTOMATED_SCANNER_UA_RE.test(ua)) {
+    recordSecurityViolation(clientIp, 3);
+    res.status(403).json({
+      detail: 'অটোমেটেড স্ক্যানার বা অননুমোদিত টুল অনুরোধ বাতিল করা হয়েছে।',
+      code: 'SCANNER_BLOCKED',
+    });
+    return;
+  }
+  if (req.path.startsWith('/api/auth/') || req.path.startsWith('/api/admin/')) {
+    const banSec = getIpBanRemainingSec(clientIp);
+    if (banSec > 0) {
+      res.setHeader('Retry-After', String(banSec));
+      res.status(429).json({
+        detail: `একাধিক সন্দেহজনক অনুরোধ শনাক্ত হওয়ায় সাময়িকভাবে ব্লক করা হয়েছে। ${banSec} সেকেন্ড পর আবার চেষ্টা করুন।`,
+        code: 'IP_TEMP_BANNED',
+        retryAfterSec: banSec,
+      });
+      return;
+    }
+  }
   const now = Date.now();
   pruneMapIfOversized(apiFloodBuckets, GLOBAL_RATE_WINDOW_MS);
   const stamps = (apiFloodBuckets.get(clientIp) || []).filter((ts) => now - ts < GLOBAL_RATE_WINDOW_MS);
@@ -2352,8 +2422,19 @@ function enforceUserActionRateLimit(
   return true;
 }
 
-const DANGEROUS_INJECTION_RE =
-  /(?:\$ne\b|\$gt\b|\$lt\b|\$where\b|\$regex\b|\$or\b|\$and\b|__proto__|constructor\s*\[|prototype\.|union\s+select\b|;\s*drop\s+table\b|'\s*or\s+['"\d]+=['"\d]+|<script\b|javascript:|onerror\s*=|onload\s*=)/i;
+const SQLI_INJECTION_RE =
+  /(?:\bunion\s+(?:all\s+)?select\b|\bselect\s+.{1,60}\s+from\b|\binsert\s+into\b|\bupdate\s+\w+\s+set\b|\bdelete\s+from\b|\b(?:drop|alter|truncate)\s+(?:table|database|schema|view)\b|\b(?:xp_cmdshell|sp_executesql|into\s+outfile|into\s+dumpfile|information_schema|load_file)\b|\b(?:sleep|benchmark|pg_sleep)\s*\(|\bwaitfor\s+delay\b|;\s*(?:select|insert|update|delete|drop|alter|create|exec|execute)\b|'\s*(?:or|and)\s+['"\d\w]+\s*=\s*['"\d\w]+|\b(?:or|and)\s+1\s*=\s*1\b|\b(?:or|and)\s+'[^']*'\s*=\s*'[^']*'|['"]\s*--\s|\/\*[\s\S]*?\*\/)/i;
+
+const XSS_INJECTION_RE =
+  /(?:<\s*\/?\s*(?:script|iframe|object|embed|applet|base|meta|link|form)\b|javascript\s*:|vbscript\s*:|data\s*:\s*text\/html|data\s*:\s*application\/javascript|<\s*svg\b[^>]*\bon\w+\s*=|<\s*img\b[^>]*\bon\w+\s*=|\bon(?:error|load|click|mouseover|mouseout|mouseenter|focus|blur|toggle|submit|change|input|keydown|keyup)\s*=|\bsrcdoc\s*=|\bexpression\s*\(|\bdocument\s*\.\s*(?:cookie|write|location)\b|%3c\s*\/?\s*script|\\u003c\s*script|&#x0*3c;)/i;
+
+const NOSQL_INJECTION_RE =
+  /(?:\$(?:ne|gt|gte|lt|lte|in|nin|where|regex|expr|function|accumulator|or|and|nor|not)\b)/i;
+
+const DANGEROUS_INJECTION_RE = new RegExp(
+  `${SQLI_INJECTION_RE.source}|${XSS_INJECTION_RE.source}|${NOSQL_INJECTION_RE.source}|__proto__|constructor\\s*\\[|prototype\\.`,
+  'i'
+);
 
 function inspectUnsafePayload(value: unknown, depth = 0): string | null {
   if (depth > 12) return 'NESTING_DEPTH_EXCEEDED';
@@ -2363,6 +2444,7 @@ function inspectUnsafePayload(value: unknown, depth = 0): string | null {
   }
   if (!value || typeof value !== 'object') return null;
   if (Array.isArray(value)) {
+    if (value.length > 300) return 'ARRAY_LIMIT_EXCEEDED';
     for (let i = 0; i < value.length; i += 1) {
       const err = inspectUnsafePayload(value[i], depth + 1);
       if (err) return err;
@@ -2370,11 +2452,15 @@ function inspectUnsafePayload(value: unknown, depth = 0): string | null {
     return null;
   }
   const obj = value as Record<string, unknown>;
-  for (const key of Object.keys(obj)) {
+  const keys = Object.keys(obj);
+  if (keys.length > 120) return 'OBJECT_KEY_LIMIT_EXCEEDED';
+  for (const key of keys) {
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
       return 'PROTOTYPE_POLLUTION_BLOCKED';
     }
-    if (key.includes('\0')) return 'NULL_BYTE_DETECTED';
+    if (key.startsWith('$') || key.includes('\0')) {
+      return key.startsWith('$') ? 'NOSQL_OPERATOR_BLOCKED' : 'NULL_BYTE_DETECTED';
+    }
     const err = inspectUnsafePayload(obj[key], depth + 1);
     if (err) return err;
   }
@@ -2388,34 +2474,94 @@ function containsInjectionPayload(raw: string): boolean {
   return DANGEROUS_INJECTION_RE.test(s);
 }
 
+function isStrictProtectedBodyPath(reqPath: string): boolean {
+  return (
+    reqPath.startsWith('/api/auth/') ||
+    reqPath.startsWith('/api/admin/') ||
+    reqPath === '/api/progress/profile' ||
+    reqPath.startsWith('/api/config') ||
+    reqPath === '/api/reviews' ||
+    reqPath.startsWith('/api/leaderboard') ||
+    reqPath.startsWith('/api/model')
+  );
+}
+
 function enforceInputShield(req: Request, res: Response, next: NextFunction): void {
-  if (!req.path.startsWith('/api/') || !req.body || typeof req.body !== 'object') {
+  if (!req.path.startsWith('/api/')) {
     next();
     return;
   }
+  const clientIp = getClientIp(req);
+
+  const checkStrictNode = (node: unknown, skipKey?: string): boolean => {
+    if (typeof node === 'string') {
+      if (
+        skipKey === 'password' ||
+        skipKey === 'newPassword' ||
+        skipKey === 'confirmPassword' ||
+        skipKey === 'existingAdminPassword' ||
+        skipKey === 'setupKey' ||
+        skipKey === 'idToken' ||
+        skipKey === 'firebaseIdToken' ||
+        skipKey === 'apiKey'
+      ) {
+        return node.includes('\0');
+      }
+      return containsInjectionPayload(node);
+    }
+    if (!node || typeof node !== 'object') return false;
+    if (Array.isArray(node)) return node.some((item) => checkStrictNode(item));
+    return Object.entries(node as Record<string, unknown>).some(([k, v]) => checkStrictNode(v, k));
+  };
+
+  if (req.query && typeof req.query === 'object') {
+    const queryErr = inspectUnsafePayload(req.query);
+    if (queryErr || checkStrictNode(req.query)) {
+      recordSecurityViolation(clientIp, 2);
+      res.status(400).json({
+        detail: 'অবৈধ বা অনিরাপদ কুয়েরি প্যারামিটার শনাক্ত হয়েছে এবং অনুরোধটি বাতিল করা হয়েছে।',
+        code: queryErr || 'UNSAFE_INPUT_BLOCKED',
+      });
+      return;
+    }
+  }
+
+  if (!req.body || typeof req.body !== 'object') {
+    next();
+    return;
+  }
+
   const structuralErr = inspectUnsafePayload(req.body);
   if (structuralErr) {
+    recordSecurityViolation(clientIp, 2);
     res.status(400).json({
       detail: 'অবৈধ বা অনিরাপদ ইনপুট গঠন শনাক্ত হয়েছে এবং অনুরোধটি বাতিল করা হয়েছে।',
       code: structuralErr,
     });
     return;
   }
-  if (req.path.startsWith('/api/auth/') || req.path.startsWith('/api/admin/users')) {
-    const checkStrings = (node: unknown, skipKey?: string): boolean => {
-      if (typeof node === 'string') {
-        if (skipKey === 'password' || skipKey === 'newPassword' || skipKey === 'idToken') {
-          return node.includes('\0');
-        }
-        return containsInjectionPayload(node);
-      }
-      if (!node || typeof node !== 'object') return false;
-      if (Array.isArray(node)) return node.some((item) => checkStrings(item));
-      return Object.entries(node as Record<string, unknown>).some(([k, v]) => checkStrings(v, k));
-    };
-    if (checkStrings(req.body)) {
+
+  // Honeypot anti-dummy trap on public auth endpoints
+  if (req.path.startsWith('/api/auth/')) {
+    const bodyObj = req.body as Record<string, unknown>;
+    const trapVal = String(
+      bodyObj.hp_trap ?? bodyObj.website ?? bodyObj.confirm_email_trap ?? ''
+    ).trim();
+    if (trapVal.length > 0) {
+      recordSecurityViolation(clientIp, 3);
+      res.status(403).json({
+        detail: 'অস্বাভাবিক বা অটোমেটেড ডামি বট অনুরোধ শনাক্ত হয়েছে।',
+        code: 'BOT_TRAP_TRIGGERED',
+      });
+      return;
+    }
+  }
+
+  if (isStrictProtectedBodyPath(req.path)) {
+    if (checkStrictNode(req.body)) {
+      recordSecurityViolation(clientIp, 2);
       res.status(400).json({
-        detail: 'অবৈধ ক্যারেক্টার বা ইনজেকশন প্যাটার্ন শনাক্ত হয়েছে। অনুগ্রহ করে সঠিক তথ্য দিন।',
+        detail: 'অবৈধ ক্যারেক্টার, SQL/XSS বা ইনজেকশন প্যাটার্ন শনাক্ত হয়েছে। অনুগ্রহ করে সঠিক তথ্য দিন।',
         code: 'UNSAFE_INPUT_BLOCKED',
       });
       return;
@@ -2487,9 +2633,70 @@ function verifyPassword(password: string, storedHash: string): boolean {
   }
 }
 
+const WEAK_COMMON_PASSWORDS = new Set([
+  '12345678',
+  '123456789',
+  '1234567890',
+  'password',
+  'password123',
+  'admin123',
+  'admin1234',
+  'qwerty123',
+  '11111111',
+  '00000000',
+  'letmein1',
+  'welcome1',
+]);
+
+function isStrongAdminPassword(pw: string): boolean {
+  if (!pw || pw.length < 8 || pw.length > 128) return false;
+  if (WEAK_COMMON_PASSWORDS.has(pw.toLowerCase())) return false;
+  const hasLetter = /[A-Za-z]/.test(pw);
+  const hasDigitOrSymbol = /[0-9!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?~`]/.test(pw);
+  return hasLetter && hasDigitOrSymbol;
+}
+
+function normalizeAdminRecord(raw: Partial<AdminAccountRecord>): AdminAccountRecord {
+  const email = normalizeEmail(raw.email);
+  const id =
+    typeof raw.id === 'string' && SAFE_ID_RE.test(raw.id)
+      ? raw.id
+      : `adm_${crypto.createHash('sha1').update(email || crypto.randomBytes(8).toString('hex')).digest('hex').slice(0, 10)}`;
+  const sessions = Array.isArray(raw.activeSessions)
+    ? raw.activeSessions.filter(
+        (s): s is DeviceSessionRecord =>
+          Boolean(s && typeof s.jti === 'string' && typeof s.expiresAt === 'string')
+      )
+    : [];
+  const nowIso = new Date().toISOString();
+  return {
+    id,
+    name: stripUntrustedTags(String(raw.name || 'TRICK A4IF Admin')).trim().slice(0, 60) || 'TRICK A4IF Admin',
+    email,
+    passwordHash: String(raw.passwordHash || ''),
+    tokenVersion: Number.isFinite(Number(raw.tokenVersion)) ? Math.max(1, Number(raw.tokenVersion)) : 1,
+    activeSessions: sessions,
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : nowIso,
+    createdBy: typeof raw.createdBy === 'string' ? raw.createdBy : undefined,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : nowIso,
+  };
+}
+
+function pruneAdminExpiredSessions(adminRec: AdminAccountRecord): boolean {
+  const list = Array.isArray(adminRec.activeSessions) ? adminRec.activeSessions : [];
+  const now = Date.now();
+  const before = list.length;
+  adminRec.activeSessions = list.filter((s) => {
+    if (!s || typeof s !== 'object') return false;
+    const exp = new Date(s.expiresAt).getTime();
+    return Number.isFinite(exp) && exp > now;
+  });
+  return adminRec.activeSessions.length !== before;
+}
+
 function loadAuthStore(): AuthStore {
   if (!fs.existsSync(AUTH_STORE_PATH)) {
-    const initial: AuthStore = { admin: null, users: [] };
+    const initial: AuthStore = { admin: null, admins: [], users: [] };
     try {
       writeJsonAtomicSync(AUTH_STORE_PATH, initial);
     } catch (err) {
@@ -2507,14 +2714,46 @@ function loadAuthStore(): AuthStore {
           )
           .map(normalizeUserRecord)
       : [];
-    return { admin: null, users };
+    const admins: AdminAccountRecord[] = [];
+    if (Array.isArray(parsed.admins)) {
+      for (const a of parsed.admins) {
+        if (a && typeof a.email === 'string' && typeof a.passwordHash === 'string' && a.passwordHash) {
+          admins.push(normalizeAdminRecord(a));
+        }
+      }
+    }
+    if (
+      parsed.admin &&
+      typeof parsed.admin.email === 'string' &&
+      typeof parsed.admin.passwordHash === 'string' &&
+      parsed.admin.passwordHash
+    ) {
+      const legacy = normalizeAdminRecord(parsed.admin);
+      if (!admins.some((a) => a.email === legacy.email)) {
+        admins.unshift(legacy);
+      }
+    }
+    return { admin: admins[0] || null, admins, users };
   } catch {
-    return { admin: null, users: [] };
+    return { admin: null, admins: [], users: [] };
   }
 }
 
 function saveAuthStore(store: AuthStore): void {
-  writeJsonAtomicSync(AUTH_STORE_PATH, { admin: null, users: store.users });
+  const admins = Array.isArray(store.admins) ? store.admins.map(normalizeAdminRecord) : [];
+  writeJsonAtomicSync(AUTH_STORE_PATH, {
+    admin: admins[0] || null,
+    admins,
+    users: store.users,
+  });
+}
+
+function isAuthorizedAdminEmail(email: string, store?: AuthStore): boolean {
+  const clean = normalizeEmail(email);
+  if (!clean) return false;
+  if (clean === ALLOWED_ADMIN_EMAIL) return true;
+  const activeStore = store || loadAuthStore();
+  return (activeStore.admins || []).some((a) => normalizeEmail(a.email) === clean);
 }
 
 function defaultGlobalModelMeta(): GlobalModelMeta {
@@ -2886,10 +3125,131 @@ function verifyAuthToken(token: string): VerifiedTokenPayload | null {
   }
 }
 
+const GOOGLE_SECURETOKEN_X509_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
+interface CachedGoogleCerts {
+  certs: Record<string, string>;
+  fetchedAt: number;
+  expiresAt: number;
+}
+
+let cachedGoogleCerts: CachedGoogleCerts | null = null;
+
+interface VerifiedFirebaseClaims {
+  uid: string;
+  email?: string;
+  email_verified?: boolean;
+}
+
+async function fetchGoogleSecureTokenCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && cachedGoogleCerts && now < cachedGoogleCerts.expiresAt) {
+    return cachedGoogleCerts.certs;
+  }
+  const resp = await fetch(GOOGLE_SECURETOKEN_X509_URL, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch Google Firebase public keys (HTTP ${resp.status})`);
+  }
+  const certs = (await resp.json()) as Record<string, string>;
+  if (!certs || typeof certs !== 'object' || Array.isArray(certs)) {
+    throw new Error('Invalid Google Firebase public keys payload');
+  }
+  const cc = String(resp.headers.get('cache-control') || '');
+  const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.min(21600, Math.max(60, Number(maxAgeMatch[1]) || 3600)) : 3600;
+  cachedGoogleCerts = {
+    certs,
+    fetchedAt: now,
+    expiresAt: now + maxAgeSec * 1000,
+  };
+  return certs;
+}
+
+async function verifyFirebaseIdTokenViaGoogleCerts(
+  fbIdToken: string
+): Promise<VerifiedFirebaseClaims> {
+  const projectId = FIREBASE_PROJECT_ID || 'plexiform-motif-jl37k';
+  const parts = fbIdToken.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Malformed Firebase ID token');
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  if (!headerB64 || !payloadB64 || !sigB64) {
+    throw new Error('Empty Firebase ID token segment');
+  }
+  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf-8')) as {
+    alg?: string;
+    kid?: string;
+  };
+  if (!header || header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    throw new Error('Unsupported Firebase ID token algorithm or missing kid');
+  }
+
+  let certs = await fetchGoogleSecureTokenCerts(false);
+  let certPem = Object.prototype.hasOwnProperty.call(certs, header.kid) ? certs[header.kid] : '';
+  if (!certPem && (!cachedGoogleCerts || Date.now() - cachedGoogleCerts.fetchedAt > 30_000)) {
+    certs = await fetchGoogleSecureTokenCerts(true);
+    certPem = Object.prototype.hasOwnProperty.call(certs, header.kid) ? certs[header.kid] : '';
+  }
+  if (!certPem) {
+    throw new Error('Firebase ID token signing key not found');
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const sigBuf = Buffer.from(sigB64, 'base64url');
+  if (!verifier.verify(certPem, sigBuf)) {
+    throw new Error('Invalid Firebase ID token signature');
+  }
+
+  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8')) as {
+    exp?: number;
+    iat?: number;
+    auth_time?: number;
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    email?: string;
+    email_verified?: boolean;
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || payload.exp <= nowSec - 60) {
+    throw new Error('Firebase ID token has expired');
+  }
+  if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat) || payload.iat > nowSec + 300) {
+    throw new Error('Firebase ID token issued-at timestamp is invalid');
+  }
+  if (
+    typeof payload.auth_time !== 'number' ||
+    !Number.isFinite(payload.auth_time) ||
+    payload.auth_time > nowSec + 300
+  ) {
+    throw new Error('Firebase ID token auth_time is invalid');
+  }
+  if (payload.aud !== projectId) {
+    throw new Error('Firebase ID token audience mismatch');
+  }
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+    throw new Error('Firebase ID token issuer mismatch');
+  }
+  if (typeof payload.sub !== 'string' || !payload.sub || payload.sub.length > 128) {
+    throw new Error('Firebase ID token subject is missing');
+  }
+  return {
+    uid: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email : undefined,
+    email_verified: Boolean(payload.email_verified),
+  };
+}
+
 async function verifyFirebaseAdminTokenSafely(
   fbIdToken: string
 ): Promise<
-  | { ok: true; decoded: Awaited<ReturnType<ReturnType<typeof getFirebaseAdminAuth>['verifyIdToken']>> }
+  | { ok: true; decoded: VerifiedFirebaseClaims }
   | { ok: false; unavailable: boolean; code: string; message: string }
 > {
   try {
@@ -2902,17 +3262,41 @@ async function verifyFirebaseAdminTokenSafely(
         message: 'Firebase ID token is missing or malformed.',
       };
     }
-    const state = getSafeFirebaseAdminState();
-    if (!state.ready || !state.app) {
+
+    const state = await getSafeFirebaseAdminState();
+    if (state.ready && state.app && state.getAuth) {
+      try {
+        const decoded = await state.getAuth(state.app).verifyIdToken(token);
+        return { ok: true, decoded };
+      } catch (adminErr) {
+        const errCode =
+          adminErr && typeof adminErr === 'object' && 'code' in adminErr
+            ? String((adminErr as { code?: unknown }).code || '')
+            : '';
+        // If firebase-admin failed due to a runtime/ESM module issue rather than a JWT check, fall through to built-in verifier
+        if (errCode && (errCode.startsWith('auth/') || errCode.includes('argument-error'))) {
+          const message =
+            adminErr instanceof Error ? adminErr.message : 'Firebase token verification failed.';
+          return { ok: false, unavailable: false, code: errCode, message };
+        }
+        console.warn('[AUTH] firebase-admin verifyIdToken fallback to Google X.509 verifier:', adminErr);
+      }
+    }
+
+    try {
+      const claims = await verifyFirebaseIdTokenViaGoogleCerts(token);
+      return { ok: true, decoded: claims };
+    } catch (fallbackErr) {
+      const msg =
+        fallbackErr instanceof Error ? fallbackErr.message : 'Firebase token verification failed.';
+      const networkUnavailable = /Failed to fetch Google Firebase public keys/i.test(msg);
       return {
         ok: false,
-        unavailable: true,
-        code: 'FIREBASE_ADMIN_UNAVAILABLE',
-        message: state.error || 'Firebase Admin SDK is not initialized.',
+        unavailable: networkUnavailable,
+        code: networkUnavailable ? 'FIREBASE_ADMIN_UNAVAILABLE' : 'FIREBASE_VERIFY_FAILED',
+        message: msg,
       };
     }
-    const decoded = await getFirebaseAdminAuth(state.app).verifyIdToken(token);
-    return { ok: true, decoded };
   } catch (err) {
     const code =
       err && typeof err === 'object' && 'code' in err
@@ -2936,21 +3320,23 @@ async function tryVerifyFirebaseAdminHeader(req: Request, res: Response): Promis
     }
     const decoded = result.decoded;
     const verifiedEmail = normalizeEmail(decoded.email);
-    if (!decoded.email_verified || verifiedEmail !== ALLOWED_ADMIN_EMAIL) {
+    const store = loadAuthStore();
+    if (!decoded.email_verified || !isAuthorizedAdminEmail(verifiedEmail, store)) {
       return false;
     }
+    const matchedAdmin = (store.admins || []).find((a) => normalizeEmail(a.email) === verifiedEmail);
     const freshToken = signAuthToken({
       sub: 'admin',
       role: 'admin',
-      email: ALLOWED_ADMIN_EMAIL,
+      email: verifiedEmail,
       ver: 1,
     });
     setSessionCookie(req, res, freshToken);
     (req as AuthenticatedRequest).authUser = {
       id: 'admin',
       role: 'admin',
-      email: ALLOWED_ADMIN_EMAIL,
-      name: 'TRICK A4IF Admin',
+      email: verifiedEmail,
+      name: matchedAdmin?.name || 'TRICK A4IF Admin',
       jti: freshToken.split('.')[0]?.slice(0, 16),
     };
     return true;
@@ -2990,15 +3376,52 @@ async function requireAuth(req: Request, res: Response, next: NextFunction): Pro
     }
 
     if (payload.role === 'admin') {
-      if (normalizeEmail(payload.email) !== ALLOWED_ADMIN_EMAIL) {
-        res.status(401).json({ detail: 'অ্যাডমিন সেশন অনুমোদিত নয়। পুনরায় গুগল সাইন-ইন করুন।', code: 'INVALID_TOKEN' });
+      const store = loadAuthStore();
+      const payloadEmail = normalizeEmail(payload.email);
+      if (payload.sub === 'admin') {
+        if (!isAuthorizedAdminEmail(payloadEmail, store)) {
+          res.status(401).json({ detail: 'অ্যাডমিন সেশন অনুমোদিত নয়। পুনরায় সাইন-ইন করুন।', code: 'INVALID_TOKEN' });
+          return;
+        }
+        const matched = (store.admins || []).find((a) => normalizeEmail(a.email) === payloadEmail);
+        (req as AuthenticatedRequest).authUser = {
+          id: 'admin',
+          role: 'admin',
+          email: payloadEmail,
+          name: matched?.name || 'TRICK A4IF Admin',
+          jti: payload.jti,
+        };
+        next();
+        return;
+      }
+
+      const adminRec = (store.admins || []).find((a) => a.id === payload.sub);
+      if (!adminRec || normalizeEmail(adminRec.email) !== payloadEmail) {
+        res.status(401).json({ detail: 'অ্যাডমিন অ্যাকাউন্টটি পাওয়া যায়নি বা সরিয়ে ফেলা হয়েছে।', code: 'ADMIN_NOT_FOUND' });
+        return;
+      }
+      if ((adminRec.tokenVersion || 1) !== payload.ver) {
+        res.status(401).json({ detail: 'অ্যাডমিন সেশন বাতিল হয়েছে, পুনরায় লগইন করুন।', code: 'SESSION_REVOKED' });
+        return;
+      }
+      const pruned = pruneAdminExpiredSessions(adminRec);
+      const activeAdminSess = adminRec.activeSessions.find((s) => s.jti === payload.jti);
+      if (!activeAdminSess) {
+        if (pruned) {
+          try {
+            saveAuthStore(store);
+          } catch {
+            // Ignore
+          }
+        }
+        res.status(401).json({ detail: 'এই অ্যাডমিন সেশনটি বন্ধ করা হয়েছে। পুনরায় লগইন করুন।', code: 'SESSION_REVOKED' });
         return;
       }
       (req as AuthenticatedRequest).authUser = {
-        id: 'admin',
+        id: adminRec.id,
         role: 'admin',
-        email: ALLOWED_ADMIN_EMAIL,
-        name: 'TRICK A4IF Admin',
+        email: adminRec.email,
+        name: adminRec.name || 'TRICK A4IF Admin',
         jti: payload.jti,
       };
       next();
@@ -5525,13 +5948,15 @@ function buildExpressApiApp() {
   });
   app.use(enforceGlobalRateLimit);
   app.use('/api/auth/login', express.json({ limit: '4kb' }));
+  app.use('/api/auth/admin/login', express.json({ limit: '8kb' }));
+  app.use('/api/auth/admin/register', express.json({ limit: '8kb' }));
   app.use('/api/auth/firebase-admin', express.json({ limit: '16kb' }));
   app.use(express.json({ limit: '1mb' }));
   app.use(enforceInputShield);
   app.use(enforceSameOriginCsrf);
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    const fbState = getSafeFirebaseAdminState();
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    const fbState = await getSafeFirebaseAdminState();
     const hasSessionSecret = Boolean((process.env.SESSION_SECRET || '').trim().length >= 16);
     const hasAdminEmail = Boolean(ALLOWED_ADMIN_EMAIL && EMAIL_RE.test(ALLOWED_ADMIN_EMAIL));
     res.json({
@@ -5541,7 +5966,9 @@ function buildExpressApiApp() {
       hasSessionSecret,
       hasSessionSecretEnv: hasSessionSecret,
       hasAdminEmail,
-      firebaseAdminReady: fbState.ready,
+      firebaseAdminReady: fbState.ready || Boolean(FIREBASE_PROJECT_ID),
+      firebaseAdminSdkReady: fbState.ready,
+      firebaseJwtVerifierReady: Boolean(FIREBASE_PROJECT_ID),
       nodeVersion: process.version,
       hostingRuntime: process.env.VERCEL === '1' ? 'vercel-serverless' : 'node-server',
       timestamp: Date.now(),
@@ -5722,11 +6149,319 @@ function buildExpressApiApp() {
     res.json({ meta: sanitizeClientGlobalModelMeta(resetMeta) });
   });
 
-  // --- SEPARATED AUTHENTICATION: STUDENT PORTAL + FIREBASE GOOGLE ADMIN ---
+  // --- SEPARATED AUTHENTICATION: STUDENT PORTAL + FIREBASE GOOGLE ADMIN + ADMIN ACCOUNTS ---
   app.get('/api/auth/status', (_req: Request, res: Response) => {
+    const store = loadAuthStore();
+    const adminCount = (store.admins || []).length;
+    const hasEnvPasscode = Boolean((process.env.ADMIN_PASSCODE || '').trim().length >= 8);
     res.json({
       studentLoginOnly: true,
       firebaseAdminEnabled: true,
+      adminBootstrapAvailable: adminCount === 0 && !hasEnvPasscode,
+      adminAccountsCount: adminCount,
+    });
+  });
+
+  app.post('/api/auth/admin/register', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const ipKey = `adminreg:${clientIp}`;
+    if (isRateLimited(ipKey, MAX_ADMIN_SETUP_ATTEMPTS)) {
+      const retryAfterSec = getRateLimitRetrySeconds(ipKey);
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        detail: `অতিরিক্ত অ্যাডমিন তৈরি করার চেষ্টা শনাক্ত হয়েছে। ${retryAfterSec} সেকেন্ড পর আবার চেষ্টা করুন।`,
+        code: 'RATE_LIMITED',
+        retryAfterSec,
+      });
+      return;
+    }
+
+    const name = stripUntrustedTags(String(req.body?.name || 'TRICK A4IF Admin'))
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 60) || 'TRICK A4IF Admin';
+    const email = normalizeEmail(req.body?.email);
+    const password = String(req.body?.password || '');
+
+    if (!isValidEmail(email)) {
+      recordAuthFailure(ipKey);
+      res.status(400).json({ detail: 'সঠিক অ্যাডমিন ইমেইল ঠিকানা দিন।', code: 'INVALID_EMAIL' });
+      return;
+    }
+    if (!isStrongAdminPassword(password)) {
+      recordAuthFailure(ipKey);
+      res.status(400).json({
+        detail: 'পাসওয়ার্ড কমপক্ষে ৮ অক্ষরের হতে হবে এবং অক্ষরের সাথে সংখ্যা বা চিহ্ন থাকতে হবে।',
+        code: 'WEAK_PASSWORD',
+      });
+      return;
+    }
+
+    const store = loadAuthStore();
+    const existingAdmins = store.admins || [];
+    if (existingAdmins.some((a) => normalizeEmail(a.email) === email)) {
+      res.status(409).json({ detail: 'এই ইমেইলে আগে থেকেই একটি অ্যাডমিন অ্যাকাউন্ট রয়েছে।', code: 'ADMIN_EXISTS' });
+      return;
+    }
+    if (store.users.some((u) => normalizeEmail(u.email) === email)) {
+      res.status(409).json({ detail: 'এই ইমেইলটি একটি শিক্ষার্থী অ্যাকাউন্ট হিসেবে ব্যবহৃত হচ্ছে।', code: 'EMAIL_CONFLICT' });
+      return;
+    }
+
+    const hasEnvPasscode = Boolean((process.env.ADMIN_PASSCODE || '').trim().length >= 8);
+    const isFirstBootstrap = existingAdmins.length === 0 && !hasEnvPasscode;
+    let createdByLabel = 'bootstrap';
+
+    if (!isFirstBootstrap) {
+      let authorized = false;
+
+      // 1) Active admin Bearer/Cookie session
+      const rawSessionTok = extractRequestToken(req);
+      const sessionPayload = rawSessionTok ? verifyAuthToken(rawSessionTok) : null;
+      if (sessionPayload && sessionPayload.role === 'admin') {
+        if (sessionPayload.sub === 'admin' && isAuthorizedAdminEmail(sessionPayload.email, store)) {
+          authorized = true;
+          createdByLabel = sessionPayload.email;
+        } else {
+          const matchedSessAdmin = existingAdmins.find((a) => a.id === sessionPayload.sub);
+          if (
+            matchedSessAdmin &&
+            (matchedSessAdmin.tokenVersion || 1) === sessionPayload.ver &&
+            matchedSessAdmin.activeSessions.some((s) => s.jti === sessionPayload.jti)
+          ) {
+            authorized = true;
+            createdByLabel = matchedSessAdmin.email;
+          }
+        }
+      }
+
+      // 2) Valid Firebase Google Admin token header/body
+      if (!authorized) {
+        const fbTok = String(req.header('x-firebase-id-token') || req.body?.firebaseIdToken || '').trim();
+        if (fbTok) {
+          const fbRes = await verifyFirebaseAdminTokenSafely(fbTok);
+          if (fbRes.ok && fbRes.decoded.email_verified) {
+            const fbEmail = normalizeEmail(fbRes.decoded.email);
+            if (isAuthorizedAdminEmail(fbEmail, store)) {
+              authorized = true;
+              createdByLabel = fbEmail;
+            }
+          }
+        }
+      }
+
+      // 3) Existing admin email + password verification
+      if (!authorized) {
+        const existingEmail = normalizeEmail(req.body?.existingAdminEmail);
+        const existingPassword = String(req.body?.existingAdminPassword || '');
+        if (existingEmail && existingPassword) {
+          const envPass = (process.env.ADMIN_PASSCODE || '').trim();
+          if (existingEmail === ALLOWED_ADMIN_EMAIL && envPass && envPass === existingPassword) {
+            authorized = true;
+            createdByLabel = ALLOWED_ADMIN_EMAIL;
+          } else {
+            const existingRec = existingAdmins.find((a) => normalizeEmail(a.email) === existingEmail);
+            if (existingRec && verifyPassword(existingPassword, existingRec.passwordHash)) {
+              authorized = true;
+              createdByLabel = existingRec.email;
+            }
+          }
+        }
+      }
+
+      // 4) Server-configured ADMIN_SETUP_KEY
+      if (!authorized) {
+        const envSetupKey = (process.env.ADMIN_SETUP_KEY || '').trim();
+        const providedKey = String(req.body?.setupKey || '').trim();
+        if (envSetupKey.length >= 8 && providedKey.length === envSetupKey.length) {
+          try {
+            if (crypto.timingSafeEqual(Buffer.from(providedKey), Buffer.from(envSetupKey))) {
+              authorized = true;
+              createdByLabel = 'setup-key';
+            }
+          } catch {
+            // Ignore
+          }
+        }
+      }
+
+      if (!authorized) {
+        recordAuthFailure(ipKey);
+        recordSecurityViolation(clientIp, 1);
+        res.status(403).json({
+          detail: 'প্রথম অ্যাডমিন তৈরি হয়ে গেছে। নতুন অ্যাডমিন তৈরি করতে অনুমোদিত Google বা বর্তমান অ্যাডমিন ইমেইল-পাসওয়ার্ড দিয়ে যাচাই করুন।',
+          code: 'ADMIN_SETUP_LOCKED',
+        });
+        return;
+      }
+    }
+
+    clearAuthFailures(ipKey);
+    const nowIso = new Date().toISOString();
+    const adminId = `adm_${crypto.randomBytes(6).toString('hex')}`;
+    const jti = crypto.randomBytes(12).toString('hex');
+    const newAdmin: AdminAccountRecord = {
+      id: adminId,
+      name,
+      email,
+      passwordHash: hashPassword(password),
+      tokenVersion: 1,
+      activeSessions: [
+        {
+          jti,
+          deviceLabel: parseDeviceLabel(req),
+          ipHint: maskClientIp(clientIp),
+          loginAt: nowIso,
+          lastSeenAt: nowIso,
+          expiresAt: new Date(Date.now() + TOKEN_TTL_MS).toISOString(),
+        },
+      ],
+      createdAt: nowIso,
+      createdBy: createdByLabel,
+      updatedAt: nowIso,
+    };
+    store.admins = [...existingAdmins, newAdmin];
+    saveAuthStore(store);
+
+    const token = signAuthToken({
+      sub: newAdmin.id,
+      role: 'admin',
+      email: newAdmin.email,
+      ver: newAdmin.tokenVersion,
+      jti,
+    });
+    setSessionCookie(req, res, token);
+    res.status(201).json({
+      token,
+      user: {
+        id: newAdmin.id,
+        role: 'admin' as AuthRole,
+        name: newAdmin.name,
+        email: newAdmin.email,
+      },
+    });
+  });
+
+  app.post('/api/auth/admin/login', (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const ipKey = `adminlogin:${clientIp}`;
+    if (isRateLimited(ipKey, MAX_IP_LOGIN_ATTEMPTS)) {
+      const retryAfterSec = getRateLimitRetrySeconds(ipKey);
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        detail: `অতিরিক্ত অ্যাডমিন লগইন চেষ্টা শনাক্ত হয়েছে। ${retryAfterSec} সেকেন্ড পর আবার চেষ্টা করুন।`,
+        code: 'RATE_LIMITED',
+        retryAfterSec,
+      });
+      return;
+    }
+
+    const email = normalizeEmail(req.body?.email);
+    const password = String(req.body?.password || '');
+    if (!isValidEmail(email) || !password) {
+      recordAuthFailure(ipKey);
+      res.status(400).json({ detail: 'সঠিক অ্যাডমিন ইমেইল ও পাসওয়ার্ড দিন।' });
+      return;
+    }
+
+    const pairKey = `adminlogin:${clientIp}:${email}`;
+    if (isRateLimited(pairKey, MAX_LOGIN_ATTEMPTS)) {
+      const retryAfterSec = getRateLimitRetrySeconds(pairKey);
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        detail: `অনেকবার ভুল পাসওয়ার্ড চেষ্টা করা হয়েছে। ${retryAfterSec} সেকেন্ড পর আবার চেষ্টা করুন।`,
+        code: 'RATE_LIMITED',
+        retryAfterSec,
+      });
+      return;
+    }
+
+    const store = loadAuthStore();
+    const envPass = (process.env.ADMIN_PASSCODE || '').trim();
+    const adminRec = (store.admins || []).find((a) => normalizeEmail(a.email) === email);
+
+    let authenticatedAdmin: AdminAccountRecord | null = null;
+    let isEnvOwner = false;
+
+    if (adminRec && verifyPassword(password, adminRec.passwordHash)) {
+      authenticatedAdmin = adminRec;
+    } else if (email === ALLOWED_ADMIN_EMAIL && envPass.length >= 8) {
+      try {
+        const a = Buffer.from(password, 'utf-8');
+        const b = Buffer.from(envPass, 'utf-8');
+        if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+          isEnvOwner = true;
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    if (!authenticatedAdmin && !isEnvOwner) {
+      recordAuthFailure(ipKey);
+      recordAuthFailure(pairKey);
+      recordSecurityViolation(clientIp, 1);
+      res.status(401).json({ detail: 'অ্যাডমিন ইমেইল অথবা পাসওয়ার্ড সঠিক নয়।', code: 'INVALID_CREDENTIALS' });
+      return;
+    }
+
+    clearAuthFailures(ipKey);
+    clearAuthFailures(pairKey);
+
+    if (isEnvOwner && !authenticatedAdmin) {
+      const token = signAuthToken({
+        sub: 'admin',
+        role: 'admin',
+        email: ALLOWED_ADMIN_EMAIL,
+        ver: 1,
+      });
+      setSessionCookie(req, res, token);
+      res.json({
+        token,
+        user: {
+          id: 'admin',
+          role: 'admin' as AuthRole,
+          name: 'TRICK A4IF Admin',
+          email: ALLOWED_ADMIN_EMAIL,
+        },
+      });
+      return;
+    }
+
+    const targetAdmin = authenticatedAdmin!;
+    pruneAdminExpiredSessions(targetAdmin);
+    const nowIso = new Date().toISOString();
+    const jti = crypto.randomBytes(12).toString('hex');
+    targetAdmin.activeSessions.push({
+      jti,
+      deviceLabel: parseDeviceLabel(req),
+      ipHint: maskClientIp(clientIp),
+      loginAt: nowIso,
+      lastSeenAt: nowIso,
+      expiresAt: new Date(Date.now() + TOKEN_TTL_MS).toISOString(),
+    });
+    if (targetAdmin.activeSessions.length > 20) {
+      targetAdmin.activeSessions = targetAdmin.activeSessions.slice(-20);
+    }
+    targetAdmin.updatedAt = nowIso;
+    saveAuthStore(store);
+
+    const token = signAuthToken({
+      sub: targetAdmin.id,
+      role: 'admin',
+      email: targetAdmin.email,
+      ver: targetAdmin.tokenVersion || 1,
+      jti,
+    });
+    setSessionCookie(req, res, token);
+    res.json({
+      token,
+      user: {
+        id: targetAdmin.id,
+        role: 'admin' as AuthRole,
+        name: targetAdmin.name || 'TRICK A4IF Admin',
+        email: targetAdmin.email,
+      },
     });
   });
 
@@ -5744,7 +6479,7 @@ function buildExpressApiApp() {
       return;
     }
 
-    const idToken = String(req.body?.idToken || '').trim();
+    const idToken = String(req.body?.idToken || req.header('x-firebase-id-token') || '').trim();
     if (!idToken || idToken.length > 8192) {
       recordAuthFailure(ipKey);
       res.status(400).json({ detail: 'ফায়ারবেস আইডি টোকেন পাওয়া যায়নি।' });
@@ -5774,20 +6509,22 @@ function buildExpressApiApp() {
 
       const decoded = verifyResult.decoded;
       const verifiedEmail = normalizeEmail(decoded.email);
-      if (!decoded.email_verified || verifiedEmail !== ALLOWED_ADMIN_EMAIL) {
+      const store = loadAuthStore();
+      if (!decoded.email_verified || !isAuthorizedAdminEmail(verifiedEmail, store)) {
         recordAuthFailure(ipKey);
         res.status(403).json({
-          detail: 'এই গুগল ইমেইলটি অ্যাডমিন হিসেবে অনুমোদিত নয়। শুধুমাত্র নির্ধারিত ফায়ারবেস অ্যাডমিন ইমেইল দিয়ে প্রবেশ করা যাবে।',
+          detail: 'এই গুগল ইমেইলটি অ্যাডমিন হিসেবে অনুমোদিত নয়। শুধুমাত্র নির্ধারিত অ্যাডমিন ইমেইল দিয়ে প্রবেশ করা যাবে।',
           code: 'ADMIN_EMAIL_FORBIDDEN',
         });
         return;
       }
 
+      const matched = (store.admins || []).find((a) => normalizeEmail(a.email) === verifiedEmail);
       clearAuthFailures(ipKey);
       const token = signAuthToken({
         sub: 'admin',
         role: 'admin',
-        email: ALLOWED_ADMIN_EMAIL,
+        email: verifiedEmail,
         ver: 1,
       });
       setSessionCookie(req, res, token);
@@ -5796,8 +6533,8 @@ function buildExpressApiApp() {
         user: {
           id: 'admin',
           role: 'admin' as AuthRole,
-          name: 'TRICK A4IF Admin',
-          email: ALLOWED_ADMIN_EMAIL,
+          name: matched?.name || 'TRICK A4IF Admin',
+          email: verifiedEmail,
         },
       });
     } catch (err) {
@@ -5835,7 +6572,8 @@ function buildExpressApiApp() {
       return;
     }
 
-    if (email === ALLOWED_ADMIN_EMAIL) {
+    const store = loadAuthStore();
+    if (isAuthorizedAdminEmail(email, store)) {
       recordAuthFailure(ipKey);
       res.status(403).json({
         detail: 'শিক্ষার্থী লগইন পোর্টাল থেকে অ্যাডমিন অ্যাকাউন্টে প্রবেশ করা যাবে না।',
@@ -5855,7 +6593,6 @@ function buildExpressApiApp() {
       return;
     }
 
-    const store = loadAuthStore();
     const user = store.users.find((u) => u.email === email);
     if (!user || !verifyPassword(password, user.passwordHash)) {
       recordAuthFailure(ipKey);
@@ -5955,6 +6692,13 @@ function buildExpressApiApp() {
           user.activeSessions = user.activeSessions.filter((s) => s.jti !== payload.jti);
           saveAuthStore(store);
         }
+      } else if (payload && payload.role === 'admin' && payload.sub !== 'admin') {
+        const store = loadAuthStore();
+        const adminRec = (store.admins || []).find((a) => a.id === payload.sub);
+        if (adminRec) {
+          adminRec.activeSessions = adminRec.activeSessions.filter((s) => s.jti !== payload.jti);
+          saveAuthStore(store);
+        }
       }
     }
     clearSessionCookie(req, res);
@@ -5999,13 +6743,15 @@ function buildExpressApiApp() {
             const fbRes = await verifyFirebaseAdminTokenSafely(fbIdToken);
             if (fbRes.ok) {
               const verifiedEmail = normalizeEmail(fbRes.decoded.email);
-              if (fbRes.decoded.email_verified && verifiedEmail === ALLOWED_ADMIN_EMAIL) {
+              const store = loadAuthStore();
+              if (fbRes.decoded.email_verified && isAuthorizedAdminEmail(verifiedEmail, store)) {
+                const matched = (store.admins || []).find((a) => normalizeEmail(a.email) === verifiedEmail);
                 let issuedToken = '';
                 try {
                   issuedToken = signAuthToken({
                     sub: 'admin',
                     role: 'admin',
-                    email: ALLOWED_ADMIN_EMAIL,
+                    email: verifiedEmail,
                     ver: 1,
                   });
                   setSessionCookie(req, res, issuedToken);
@@ -6020,8 +6766,8 @@ function buildExpressApiApp() {
                     user: {
                       id: 'admin',
                       role: 'admin' as AuthRole,
-                      name: 'TRICK A4IF Admin',
-                      email: ALLOWED_ADMIN_EMAIL,
+                      name: matched?.name || 'TRICK A4IF Admin',
+                      email: verifiedEmail,
                     },
                   });
                   return;
@@ -6064,24 +6810,91 @@ function buildExpressApiApp() {
       }
 
       if (payload.role === 'admin') {
-        let adminEmailValid = false;
+        let storeForAdmin: AuthStore | null = null;
         try {
-          adminEmailValid = normalizeEmail(payload.email) === ALLOWED_ADMIN_EMAIL;
-        } catch (adminCheckErr) {
-          console.error('[AUTH /me] Admin email check error:', adminCheckErr);
-          adminEmailValid = false;
+          storeForAdmin = loadAuthStore();
+        } catch (adminStoreErr) {
+          console.error('[AUTH /me] Admin store load error:', adminStoreErr);
+          storeForAdmin = { admin: null, admins: [], users: [] };
         }
-        if (!adminEmailValid) {
+        const payloadEmail = normalizeEmail(payload.email);
+
+        if (payload.sub === 'admin') {
+          let adminEmailValid = false;
+          try {
+            adminEmailValid = isAuthorizedAdminEmail(payloadEmail, storeForAdmin);
+          } catch (adminCheckErr) {
+            console.error('[AUTH /me] Admin email check error:', adminCheckErr);
+            adminEmailValid = false;
+          }
+          if (!adminEmailValid) {
+            try {
+              clearSessionCookie(req, res);
+            } catch (clearErr) {
+              console.error('[AUTH /me] Clear admin cookie error:', clearErr);
+            }
+            res.status(401).json({
+              authenticated: false,
+              user: null,
+              detail: 'অ্যাডমিন সেশন অনুমোদিত নয়। পুনরায় সাইন-ইন করুন।',
+              code: 'INVALID_TOKEN',
+            });
+            return;
+          }
+          const matched = (storeForAdmin.admins || []).find((a) => normalizeEmail(a.email) === payloadEmail);
+          res.json({
+            authenticated: true,
+            token: rawToken,
+            user: {
+              id: 'admin',
+              role: 'admin' as AuthRole,
+              name: matched?.name || 'TRICK A4IF Admin',
+              email: payloadEmail,
+            },
+          });
+          return;
+        }
+
+        const adminRec = (storeForAdmin.admins || []).find((a) => a.id === payload.sub);
+        if (!adminRec || normalizeEmail(adminRec.email) !== payloadEmail || (adminRec.tokenVersion || 1) !== payload.ver) {
           try {
             clearSessionCookie(req, res);
-          } catch (clearErr) {
-            console.error('[AUTH /me] Clear admin cookie error:', clearErr);
+          } catch {
+            // Ignore
           }
           res.status(401).json({
             authenticated: false,
             user: null,
-            detail: 'অ্যাডমিন সেশন অনুমোদিত নয়। পুনরায় গুগল সাইন-ইন করুন।',
-            code: 'INVALID_TOKEN',
+            detail: 'অ্যাডমিন সেশন বাতিল বা পাওয়া যায়নি। পুনরায় লগইন করুন।',
+            code: 'SESSION_REVOKED',
+          });
+          return;
+        }
+        let activeAdminSess: DeviceSessionRecord | undefined;
+        try {
+          const pruned = pruneAdminExpiredSessions(adminRec);
+          activeAdminSess = adminRec.activeSessions.find((s) => s.jti === payload.jti);
+          if (!activeAdminSess && pruned) {
+            try {
+              saveAuthStore(storeForAdmin);
+            } catch {
+              // Ignore
+            }
+          }
+        } catch {
+          activeAdminSess = undefined;
+        }
+        if (!activeAdminSess) {
+          try {
+            clearSessionCookie(req, res);
+          } catch {
+            // Ignore
+          }
+          res.status(401).json({
+            authenticated: false,
+            user: null,
+            detail: 'অ্যাডমিন সেশনের মেয়াদ শেষ হয়েছে। পুনরায় লগইন করুন।',
+            code: 'SESSION_REVOKED',
           });
           return;
         }
@@ -6089,10 +6902,10 @@ function buildExpressApiApp() {
           authenticated: true,
           token: rawToken,
           user: {
-            id: 'admin',
+            id: adminRec.id,
             role: 'admin' as AuthRole,
-            name: 'TRICK A4IF Admin',
-            email: ALLOWED_ADMIN_EMAIL,
+            name: adminRec.name || 'TRICK A4IF Admin',
+            email: adminRec.email,
           },
         });
         return;
@@ -6254,6 +7067,103 @@ function buildExpressApiApp() {
   });
 
   // --- ADMIN CONTROL PANEL ROUTES (STRICTLY ADMIN ONLY) ---
+  app.get('/api/admin/admins', requireAuth, requireAdmin, (_req: Request, res: Response) => {
+    const store = loadAuthStore();
+    const admins = (store.admins || []).map((a) => ({
+      id: a.id,
+      name: a.name,
+      email: a.email,
+      createdAt: a.createdAt,
+      createdBy: a.createdBy || 'owner',
+      updatedAt: a.updatedAt,
+      activeDevicesCount: Array.isArray(a.activeSessions) ? a.activeSessions.length : 0,
+      isPrimaryOwner: normalizeEmail(a.email) === ALLOWED_ADMIN_EMAIL,
+    }));
+    res.json({ admins, primaryOwnerEmail: ALLOWED_ADMIN_EMAIL });
+  });
+
+  app.post('/api/admin/admins', requireAuth, requireAdmin, (req: Request, res: Response) => {
+    const authUser = (req as AuthenticatedRequest).authUser;
+    const name = stripUntrustedTags(String(req.body?.name || 'TRICK A4IF Admin'))
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 60) || 'TRICK A4IF Admin';
+    const email = normalizeEmail(req.body?.email);
+    const password = String(req.body?.password || '');
+    if (!isValidEmail(email)) {
+      res.status(400).json({ detail: 'সঠিক অ্যাডমিন ইমেইল দিন।' });
+      return;
+    }
+    if (!isStrongAdminPassword(password)) {
+      res.status(400).json({
+        detail: 'পাসওয়ার্ড কমপক্ষে ৮ অক্ষরের হতে হবে এবং অক্ষরের সাথে সংখ্যা বা চিহ্ন থাকতে হবে।',
+      });
+      return;
+    }
+    const store = loadAuthStore();
+    const existingAdmins = store.admins || [];
+    if (existingAdmins.some((a) => normalizeEmail(a.email) === email)) {
+      res.status(409).json({ detail: 'এই ইমেইলে ইতিমধ্যেই একটি অ্যাডমিন অ্যাকাউন্ট রয়েছে।' });
+      return;
+    }
+    if (store.users.some((u) => normalizeEmail(u.email) === email)) {
+      res.status(409).json({ detail: 'এই ইমেইলটি একটি শিক্ষার্থী অ্যাকাউন্ট হিসেবে নিবন্ধিত।' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const newAdmin: AdminAccountRecord = {
+      id: `adm_${crypto.randomBytes(6).toString('hex')}`,
+      name,
+      email,
+      passwordHash: hashPassword(password),
+      tokenVersion: 1,
+      activeSessions: [],
+      createdAt: nowIso,
+      createdBy: authUser?.email || ALLOWED_ADMIN_EMAIL,
+      updatedAt: nowIso,
+    };
+    store.admins = [...existingAdmins, newAdmin];
+    saveAuthStore(store);
+    res.status(201).json({
+      admin: {
+        id: newAdmin.id,
+        name: newAdmin.name,
+        email: newAdmin.email,
+        createdAt: newAdmin.createdAt,
+        createdBy: newAdmin.createdBy,
+        updatedAt: newAdmin.updatedAt,
+        activeDevicesCount: 0,
+        isPrimaryOwner: normalizeEmail(newAdmin.email) === ALLOWED_ADMIN_EMAIL,
+      },
+    });
+  });
+
+  app.delete('/api/admin/admins/:adminId', requireAuth, requireAdmin, (req: Request, res: Response) => {
+    const adminId = String(req.params.adminId || '').trim();
+    const authUser = (req as AuthenticatedRequest).authUser;
+    if (!SAFE_ID_RE.test(adminId)) {
+      res.status(400).json({ detail: 'Invalid admin ID' });
+      return;
+    }
+    const store = loadAuthStore();
+    const target = (store.admins || []).find((a) => a.id === adminId);
+    if (!target) {
+      res.status(404).json({ detail: 'অ্যাডমিন অ্যাকাউন্ট পাওয়া যায়নি।' });
+      return;
+    }
+    if (normalizeEmail(target.email) === ALLOWED_ADMIN_EMAIL) {
+      res.status(403).json({ detail: 'প্রাইমারি ওনার অ্যাডমিন অ্যাকাউন্ট মুছে ফেলা যাবে না।' });
+      return;
+    }
+    if (authUser?.id === target.id) {
+      res.status(400).json({ detail: 'বর্তমানে লগইন থাকা নিজের অ্যাকাউন্ট মুছে ফেলা যাবে না।' });
+      return;
+    }
+    store.admins = (store.admins || []).filter((a) => a.id !== adminId);
+    saveAuthStore(store);
+    res.json({ deleted: true, id: adminId });
+  });
+
   app.get('/api/admin/users', requireAuth, requireAdmin, (_req: Request, res: Response) => {
     const store = loadAuthStore();
     const leaderboardMap = new Map(loadLeaderboardRaw().map((r) => [r.studentId, r]));
@@ -6920,8 +7830,10 @@ function buildExpressApiApp() {
   }
 
   app.get('/api/student/providers', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'ব্যক্তিগত API তালিকা' });
     const list = normalizePersonalProviderList(progress.personalProviders, id.studentId);
     res.json({
       providers: sanitizeStudentProviderTelemetry(list),
@@ -6930,7 +7842,10 @@ function buildExpressApiApp() {
 
   app.post('/api/student/providers', requireAuth, async (req: Request, res: Response) => {
     if (!enforceUserActionRateLimit(req, res, 'provider-probe', 24)) return;
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
+    const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'ব্যক্তিগত API তালিকা' });
     let candidate: ProviderConfig;
     try {
       candidate = await buildValidatedStudentCandidate((req.body || {}) as Record<string, unknown>, id.studentId, 0);
@@ -6939,7 +7854,6 @@ function buildExpressApiApp() {
       return;
     }
 
-    const progress = loadLessonProgress(id.studentId);
     const list = normalizePersonalProviderList(progress.personalProviders, id.studentId);
     if (list.length >= MAX_PERSONAL_PROVIDERS) {
       res.status(400).json({
@@ -6984,14 +7898,16 @@ function buildExpressApiApp() {
 
   app.post('/api/student/providers/bulk', requireAuth, async (req: Request, res: Response) => {
     if (!enforceUserActionRateLimit(req, res, 'provider-bulk', 4)) return;
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
+    const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'ব্যক্তিগত API তালিকা' });
     const rawEntries = Array.isArray(req.body?.entries) ? req.body.entries.slice(0, 50) : [];
     if (rawEntries.length === 0) {
       res.status(400).json({ detail: 'বাল্ক ইমপোর্টের জন্য অন্তত ১টি API Key দিন।' });
       return;
     }
 
-    const progress = loadLessonProgress(id.studentId);
     const list = normalizePersonalProviderList(progress.personalProviders, id.studentId);
     const availableSlots = Math.max(0, MAX_PERSONAL_PROVIDERS - list.length);
     if (availableSlots === 0) {
@@ -7163,6 +8079,7 @@ function buildExpressApiApp() {
   });
 
   app.delete('/api/student/providers/:providerId', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const providerId = String(req.params.providerId || '').trim();
     if (!SAFE_ID_RE.test(providerId)) {
@@ -7170,6 +8087,7 @@ function buildExpressApiApp() {
       return;
     }
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'ব্যক্তিগত API তালিকা' });
     const list = normalizePersonalProviderList(progress.personalProviders, id.studentId);
     const filtered = list.filter((p) => !(p.id === providerId && p.ownerUserId === id.studentId));
     if (filtered.length === list.length) {
@@ -7186,9 +8104,11 @@ function buildExpressApiApp() {
 
   app.post('/api/student/providers/test', requireAuth, async (req: Request, res: Response) => {
     if (!enforceUserActionRateLimit(req, res, 'provider-probe', 24)) return;
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const providerId = String(req.body?.providerId || '').trim();
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'ব্যক্তিগত API তালিকা' });
     const list = normalizePersonalProviderList(progress.personalProviders, id.studentId);
     const target = providerId ? list.find((p) => p.id === providerId && p.ownerUserId === id.studentId) : undefined;
 
@@ -7298,6 +8218,7 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/progress/mode', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const mode = req.body?.mode as TutorMode;
     if (!['romantic', 'vodro', 'strict'].includes(mode)) {
@@ -7305,20 +8226,24 @@ function buildExpressApiApp() {
       return;
     }
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'টিউটর মোড' });
     progress.mode = mode;
     saveLessonProgress(progress, id.studentId);
     res.json({ mode });
   });
 
   app.post('/api/progress/brain', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'ব্রেইন কনফিগারেশন' });
     progress.brainConfig = sanitizeBrainConfig(req.body, progress.brainConfig);
     saveLessonProgress(progress, id.studentId);
     res.json({ brainConfig: progress.brainConfig });
   });
 
   app.post('/api/progress/profile', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const name = stripUntrustedTags(String(req.body?.name || '')).replace(/\s+/g, ' ').trim().slice(0, 48);
     const rawGender = String(req.body?.gender ?? '').trim().toLowerCase();
@@ -7342,6 +8267,7 @@ function buildExpressApiApp() {
       return;
     }
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'শিক্ষার্থী প্রোফাইল' });
     progress.studentProfile = {
       name,
       gender: rawGender as StudentGender,
@@ -7381,8 +8307,10 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/iq/start', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'IQ মূল্যায়ন' });
     const questions = buildIqSessionQuestions();
     const assessmentId = `iq-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const session: PendingIqSession = {
@@ -7405,6 +8333,7 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/iq/submit', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const assessmentId = String(req.body?.assessmentId || '').trim();
     const rawAnswers = req.body?.answers;
@@ -7414,6 +8343,7 @@ function buildExpressApiApp() {
       return;
     }
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'IQ মূল্যায়ন' });
     const session = (progress.pendingIqTests || []).find((s) => s.assessmentId === assessmentId);
     if (!session) {
       res.status(400).json({ detail: 'IQ assessment session not found or expired.' });
@@ -7491,13 +8421,18 @@ function buildExpressApiApp() {
   });
 
   app.get('/api/lessons/files', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'সংরক্ষিত ফাইল' });
     res.json({ savedFiles: progress.savedFiles || [] });
   });
 
   app.get('/api/lessons/file/:filename', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
+    const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'সংরক্ষিত ফাইল' });
     const rawName = String(req.params.filename || '').trim();
     if (!SAFE_FILENAME_RE.test(rawName)) {
       res.status(400).json({ detail: 'Invalid filename' });
@@ -7513,6 +8448,7 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/lessons/file', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const rawName = String(req.body?.filename || '').trim();
     if (!rawName || rawName.includes('..') || rawName.includes('/') || rawName.includes('\\')) {
@@ -7527,6 +8463,7 @@ function buildExpressApiApp() {
     }
     const content = sanitizeControlChars(String(req.body?.content ?? '')).slice(0, MAX_CODE_LEN);
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'সংরক্ষিত ফাইল' });
     const existing = progress.savedFiles.find((f) => f.filename === filename);
     if (!existing && progress.savedFiles.length >= MAX_SAVED_FILES) {
       res.status(400).json({ detail: `সর্বোচ্চ ${MAX_SAVED_FILES}টি লেসন ফাইল সংরক্ষণ করা যাবে।` });
@@ -7541,6 +8478,7 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/progress/level', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const level = Number(req.body?.level);
     if (!Number.isInteger(level) || level < 0 || level > 11) {
@@ -7548,6 +8486,7 @@ function buildExpressApiApp() {
       return;
     }
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'লেসন প্রগ্রেস' });
     progress.currentLevel = level;
     progress.stepInLevel = 0;
     progress.currentStep = Math.max(progress.currentStep || 0, level);
@@ -7583,8 +8522,10 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/progress/curriculum', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'ক্লাস কারিকুলাম' });
     const action = String(req.body?.action || '').trim();
     const cur = sanitizeCurriculum(
       progress.curriculum,
@@ -7801,15 +8742,18 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/progress/code', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const code = sanitizeControlChars(String(req.body?.code ?? '')).slice(0, MAX_CODE_LEN);
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'কোড এডিটর' });
     progress.latestHtmlCode = code;
     saveLessonProgress(progress, id.studentId);
     res.json({ latestHtmlCode: progress.latestHtmlCode });
   });
 
   app.post('/api/lab/verify', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const level = Number(req.body?.level);
     if (!Number.isInteger(level) || level < 0 || level > 11) {
@@ -7823,6 +8767,7 @@ function buildExpressApiApp() {
     const passed = totalChecks > 0 && score === totalChecks;
 
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'ল্যাব ভেরিফিকেশন' });
     if (rawCode.trim()) {
       progress.latestHtmlCode = rawCode;
     }
@@ -7890,6 +8835,7 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/progress/toggle-module', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const level = Number(req.body?.level);
     if (!Number.isInteger(level) || level < 0 || level > 11) {
@@ -7897,6 +8843,7 @@ function buildExpressApiApp() {
       return;
     }
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'মডিউল প্রগ্রেস' });
     const list = Array.isArray(progress.completedModules) ? [...progress.completedModules] : [];
     const awarded = Array.isArray(progress.awardedModules) ? [...progress.awardedModules] : [];
     let xpDelta = 0;
@@ -7943,20 +8890,24 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/progress/model-lock', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const locked = Boolean(req.body?.locked);
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: '3D মডেল লক' });
     progress.modelLocked = locked;
     saveLessonProgress(progress, id.studentId);
     res.json({ modelLocked: progress.modelLocked });
   });
 
   app.post('/api/progress/study-time', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const rawDelta = Math.round(Number(req.body?.deltaSeconds ?? 0));
     const delta = Number.isFinite(rawDelta) ? Math.min(120, Math.max(0, rawDelta)) : 0;
     const view = String(req.body?.view || 'classroom');
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'স্টাডি টাইমার' });
     const today = todayDateKey();
     if (progress.studyDate !== today) {
       progress.studyDate = today;
@@ -7992,8 +8943,10 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/progress/class-start', requireAuth, async (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'লাইভ ক্লাস' });
     const cur = sanitizeCurriculum(
       progress.curriculum,
       progress.currentLevel ?? 0,
@@ -8111,8 +9064,10 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/progress/reset', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const prev = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, prev.ownerUserId, { resourceName: 'ক্লাস প্রগ্রেস' });
     const scope = String(req.body?.scope || 'full');
     const prevCurr = sanitizeCurriculum(
       prev.curriculum,
@@ -8194,8 +9149,10 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/leaderboard/sync', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'লিডারবোর্ড' });
     const entries = upsertLeaderboardStudent({
       studentId: id.studentId,
       viewerRole: id.role,
@@ -8249,12 +9206,15 @@ function buildExpressApiApp() {
   });
 
   app.get('/api/reviews', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'রিভিউ রেকর্ড' });
     res.json({ reviews: progress.reviews || [] });
   });
 
   app.post('/api/reviews', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const author = stripUntrustedTags(String(req.body?.author || '')).slice(0, 60);
     const comment = stripUntrustedTags(String(req.body?.comment || '')).slice(0, 500);
@@ -8274,6 +9234,7 @@ function buildExpressApiApp() {
     };
 
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'রিভিউ রেকর্ড' });
     if (!Array.isArray(progress.reviews)) progress.reviews = [];
     progress.reviews.unshift(entry);
     progress.reviews = progress.reviews.slice(0, MAX_STORED_REVIEWS);
@@ -8282,6 +9243,7 @@ function buildExpressApiApp() {
   });
 
   const prepareChatTurn = (req: Request) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const authEmail = String((req as AuthenticatedRequest).authUser?.email || '').trim();
     const isProfileIntro = Boolean(req.body?.isProfileIntro);
@@ -8297,6 +9259,7 @@ function buildExpressApiApp() {
 
     const configRaw = loadApiConfigRaw();
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'লাইভ টিউটর চ্যাট' });
     progress.mode = mode;
     if (req.body?.brainConfig) {
       progress.brainConfig = sanitizeBrainConfig(req.body.brainConfig, progress.brainConfig);
@@ -9237,9 +10200,11 @@ function buildExpressApiApp() {
 
   app.post('/api/quiz/generate', requireAuth, async (req: Request, res: Response) => {
     if (!enforceUserActionRateLimit(req, res, 'ai-chat', 45)) return;
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const configRaw = loadApiConfigRaw();
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'এআই কুইজ' });
     const studentPersonalEnabled = normalizePersonalProviderList(progress.personalProviders, id.studentId)
       .filter((p) => p.ownerUserId === id.studentId && p.enabled && p.apiKey?.trim())
       .map((provider) => ({ provider, scope: 'student' as const }));
@@ -9358,12 +10323,14 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/quiz/submit', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const quizId = String(req.body?.quizId || '').trim();
     const selectedAnswers: number[] = Array.isArray(req.body?.selectedAnswers)
       ? req.body.selectedAnswers.map((v: unknown) => Number(v))
       : [];
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'কুইজ সাবমিশন' });
 
     if (!SAFE_ID_RE.test(quizId)) {
       res.status(400).json({ detail: 'Missing or invalid server quiz session ID' });
@@ -9433,6 +10400,7 @@ function buildExpressApiApp() {
   });
 
   app.post('/api/quiz/inline-answer', requireAuth, (req: Request, res: Response) => {
+    const rls = enforceRlsContext(req);
     const id = extractStudentIdentity(req);
     const quizId = String(req.body?.quizId || '').trim();
     const selectedIndex = Number(req.body?.selectedIndex);
@@ -9441,6 +10409,7 @@ function buildExpressApiApp() {
       return;
     }
     const progress = loadLessonProgress(id.studentId);
+    assertRlsOwnership(rls, progress.ownerUserId, { resourceName: 'ইনলাইন কুইজ' });
     const claimed = Array.isArray(progress.claimedInlineQuizIds) ? progress.claimedInlineQuizIds : [];
     if (claimed.includes(quizId)) {
       res.status(400).json({ detail: 'Inline quiz reward already claimed' });

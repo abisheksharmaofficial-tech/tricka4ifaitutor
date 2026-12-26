@@ -97,6 +97,40 @@ function validateSafeApiPath(pathname: string): boolean {
   return true;
 }
 
+const EDGE_SCANNER_UA_RE =
+  /(?:\bsqlmap\b|\bnikto\b|\bacunetix\b|\bnuclei\b|\bhavij\b|\bcommix\b|\bburpsuite\b|\bnessus\b|\bmetasploit\b|\bhydra\b|\bdirbuster\b|\bgobuster\b|\bwpscan\b|\bmasscan\b|\bzgrab\b|\bnetsparker\b)/i;
+
+const EDGE_QUERY_INJECTION_RE =
+  /(?:<\s*\/?\s*(?:script|iframe|object|embed)\b|javascript\s*:|\bon(?:error|load|click)\s*=|\bunion\s+(?:all\s+)?select\b|\b(?:drop|alter|truncate)\s+(?:table|database)\b|\b(?:or|and)\s+1\s*=\s*1\b|__proto__|\$(?:ne|gt|lt|where|regex)\b)/i;
+
+function checkEdgeInputShield(request: Request, incomingUrl: URL): Response | null {
+  const ua = String(request.headers.get('user-agent') || '').slice(0, 400);
+  if (EDGE_SCANNER_UA_RE.test(ua)) {
+    return new Response(
+      JSON.stringify({
+        authenticated: false,
+        user: null,
+        detail: 'অটোমেটেড স্ক্যানার বা অননুমোদিত টুল অনুরোধ বাতিল করা হয়েছে।',
+        code: 'SCANNER_BLOCKED',
+      }),
+      { status: 403, headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' } }
+    );
+  }
+  const rawQuery = `${incomingUrl.search} ${decodeURIComponent(incomingUrl.search || '')}`;
+  if (EDGE_QUERY_INJECTION_RE.test(rawQuery)) {
+    return new Response(
+      JSON.stringify({
+        authenticated: false,
+        user: null,
+        detail: 'অবৈধ SQL/XSS বা ইনজেকশন কুয়েরি শনাক্ত হয়েছে এবং অনুরোধ বাতিল করা হয়েছে।',
+        code: 'UNSAFE_INPUT_BLOCKED',
+      }),
+      { status: 400, headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' } }
+    );
+  }
+  return null;
+}
+
 function attachEdgeSecurityHeaders(headers: Headers): void {
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -106,12 +140,21 @@ function attachEdgeSecurityHeaders(headers: Headers): void {
 }
 
 export async function onRequest(context: PagesContext): Promise<Response> {
+  const incomingUrl = new URL(context.request.url);
+  const shieldReject = checkEdgeInputShield(context.request, incomingUrl);
+  if (shieldReject) {
+    return shieldReject;
+  }
+
   const backendBase = String(context.env?.API_BACKEND_URL || '').trim().replace(/\/+$/, '');
   const backendUrl = backendBase ? validateBackendBase(backendBase) : null;
   if (!backendUrl) {
     return new Response(
       JSON.stringify({
-        detail: 'Cloudflare Pages env API_BACKEND_URL is missing or must be a valid HTTPS backend URL.',
+        authenticated: false,
+        user: null,
+        detail:
+          'Cloudflare Pages-এ API_BACKEND_URL এনভায়রনমেন্ট ভ্যারিয়েবল সেট করা নেই। আপনার Vercel/Node ব্যাকএন্ড URL যোগ করুন অথবা অ্যাডমিন ইমেইল-পাসওয়ার্ড দিয়ে লগইন করুন।',
         code: 'BACKEND_URL_MISSING',
       }),
       {
@@ -121,10 +164,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     );
   }
 
-  const incomingUrl = new URL(context.request.url);
   if (!validateSafeApiPath(incomingUrl.pathname)) {
     return new Response(
       JSON.stringify({
+        authenticated: false,
+        user: null,
         detail: 'অবৈধ API পাথ অনুরোধ বাতিল করা হয়েছে।',
         code: 'BAD_PATH',
       }),
@@ -153,6 +197,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     'x-rewrite-url',
   ]) {
     headers.delete(dangerous);
+  }
+  const cfIp = context.request.headers.get('cf-connecting-ip');
+  if (cfIp && !headers.has('x-forwarded-for')) {
+    headers.set('x-forwarded-for', cfIp);
   }
   headers.set('x-forwarded-host', incomingUrl.host);
   headers.set('x-forwarded-proto', incomingUrl.protocol.replace(':', ''));
@@ -227,6 +275,30 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }
     }
     attachEdgeSecurityHeaders(respHeaders);
+
+    const upstreamContentType = String(upstreamRes.headers.get('content-type') || '').toLowerCase();
+    const isJson = upstreamContentType.includes('application/json');
+    if (upstreamRes.status >= 400 && !isJson) {
+      const preview = (await upstreamRes.text().catch(() => '')).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
+      respHeaders.delete('content-length');
+      respHeaders.delete('content-encoding');
+      respHeaders.set('Content-Type', 'application/json; charset=utf-8');
+      return new Response(
+        JSON.stringify({
+          authenticated: false,
+          user: null,
+          detail: `ব্যাকএন্ড সার্ভার (HTTP ${upstreamRes.status}) সঠিক JSON সাড়া দেয়নি। API_BACKEND_URL (${backendUrl.origin}) চালু আছে কিনা যাচাই করুন।`,
+          code: 'UPSTREAM_NON_JSON_ERROR',
+          upstreamStatus: upstreamRes.status,
+          preview,
+        }),
+        {
+          status: upstreamRes.status >= 500 ? 502 : upstreamRes.status,
+          headers: respHeaders,
+        }
+      );
+    }
+
     return new Response(upstreamRes.body, {
       status: upstreamRes.status,
       statusText: upstreamRes.statusText,
@@ -238,6 +310,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     attachEdgeSecurityHeaders(errHeaders);
     return new Response(
       JSON.stringify({
+        authenticated: false,
+        user: null,
         detail: `Cloudflare Proxy Error: ${detail}`,
         code: 'UPSTREAM_PROXY_FAILED',
       }),

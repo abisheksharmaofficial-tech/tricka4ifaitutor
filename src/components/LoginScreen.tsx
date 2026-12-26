@@ -65,6 +65,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
   }, [lockoutSec]);
 
   React.useEffect(() => {
+    if (
+      authNotice &&
+      /(?:অ্যাডমিন|ফায়ারবেস|গুগল|Firebase|ADMIN_|FIREBASE_|AUTH_ME|SERVERLESS_)/i.test(authNotice)
+    ) {
+      setAdminError(authNotice);
+      setAdminModalOpen(true);
+    }
+  }, [authNotice]);
+
+  React.useEffect(() => {
+    if (authNotice) return;
     let active = true;
     completeAdminRedirectSignIn()
       .then(async (redirectResult) => {
@@ -84,10 +95,26 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
         const data = await res.json().catch(() => ({}));
         if (!active) return;
         if (!res.ok) {
-          throw new Error(data.detail || 'অ্যাডমিন যাচাই ব্যর্থ হয়েছে।');
+          const codeHint = data?.code ? ` [${data.code}]` : '';
+          throw new Error((data.detail || data.error || 'অ্যাডমিন যাচাই ব্যর্থ হয়েছে।') + codeHint);
+        }
+        const meRes = await fetch('/api/auth/me', {
+          credentials: 'include',
+          headers: {
+            ...(data.token ? { Authorization: `Bearer ${data.token}` } : {}),
+            'X-Firebase-Id-Token': redirectResult.idToken,
+          },
+        });
+        const meData = await meRes.json().catch(() => ({}));
+        if (!active) return;
+        if (!meRes.ok || !meData?.user || meData?.authenticated === false) {
+          const codeHint = meData?.code ? ` [${meData.code}]` : '';
+          throw new Error(
+            (meData?.detail || meData?.error || 'সেশন যাচাই করা যায়নি।') + codeHint
+          );
         }
         setAdminModalOpen(false);
-        onAuthenticated(data.token, data.user);
+        onAuthenticated(String(meData.token || data.token), meData.user);
       })
       .catch((err) => {
         if (!active) return;
@@ -137,14 +164,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: cleanEmail, password, deviceId }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.status === 429) {
         const waitSec = Math.max(5, Number(data.retryAfterSec || 60));
         setLockoutSec(waitSec);
         throw new Error(data.detail || `অতিরিক্ত চেষ্টা করা হয়েছে। ${waitSec} সেকেন্ড পর আবার চেষ্টা করুন।`);
       }
       if (!res.ok) {
-        throw new Error(data.detail || 'লগইন ব্যর্থ হয়েছে।');
+        const codeHint = data?.code ? ` [${data.code}]` : '';
+        throw new Error((data.detail || data.error || 'লগইন ব্যর্থ হয়েছে।') + codeHint);
       }
       onAuthenticated(data.token, data.user);
     } catch (err) {
@@ -168,16 +196,31 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ authNotice, onAuthenti
         },
         body: JSON.stringify({ idToken }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.status === 429) {
         const waitSec = Math.max(5, Number(data.retryAfterSec || 60));
         throw new Error(data.detail || `অতিরিক্ত প্রচেষ্টা শনাক্ত হয়েছে। ${waitSec} সেকেন্ড পর আবার চেষ্টা করুন।`);
       }
       if (!res.ok) {
-        throw new Error(data.detail || 'অ্যাডমিন যাচাই ব্যর্থ হয়েছে।');
+        const codeHint = data?.code ? ` [${data.code}]` : '';
+        throw new Error((data.detail || data.error || 'অ্যাডমিন যাচাই ব্যর্থ হয়েছে।') + codeHint);
+      }
+      const meRes = await fetch('/api/auth/me', {
+        credentials: 'include',
+        headers: {
+          ...(data.token ? { Authorization: `Bearer ${data.token}` } : {}),
+          'X-Firebase-Id-Token': idToken,
+        },
+      });
+      const meData = await meRes.json().catch(() => ({}));
+      if (!meRes.ok || !meData?.user || meData?.authenticated === false) {
+        const codeHint = meData?.code ? ` [${meData.code}]` : '';
+        throw new Error(
+          (meData?.detail || meData?.error || 'সেশন যাচাই করা যায়নি।') + codeHint
+        );
       }
       setAdminModalOpen(false);
-      onAuthenticated(data.token, data.user);
+      onAuthenticated(String(meData.token || data.token), meData.user);
     } catch (err) {
       setAdminError(
         err instanceof Error ? err.message : 'গুগল সাইন-ইন সম্পন্ন করা যায়নি।'

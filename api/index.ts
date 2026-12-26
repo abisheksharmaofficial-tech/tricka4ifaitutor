@@ -17,8 +17,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       };
       cachedApp = await mod.getExpressApp();
     }
-    return cachedApp(req, res);
+    return await cachedApp(req, res);
   } catch (err) {
+    cachedApp = null;
     const message = err instanceof Error ? err.message : 'Internal server error';
     console.error('[Vercel API Handler Crash]:', err);
     if (!res.headersSent) {

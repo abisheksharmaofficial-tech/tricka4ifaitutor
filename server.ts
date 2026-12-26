@@ -5,7 +5,13 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { initializeApp as initializeFirebaseAdminApp, getApps as getFirebaseAdminApps, getApp as getFirebaseAdminApp } from 'firebase-admin/app';
+import {
+  initializeApp as initializeFirebaseAdminApp,
+  getApps as getFirebaseAdminApps,
+  getApp as getFirebaseAdminApp,
+  cert as firebaseAdminCert,
+  type App as FirebaseAdminApp,
+} from 'firebase-admin/app';
 import { getAuth as getFirebaseAdminAuth } from 'firebase-admin/auth';
 import WebSocket from 'ws';
 
@@ -182,10 +188,14 @@ const ALLOWED_CORS_ORIGINS = parseAllowedCorsOrigins();
 function loadFirebaseProjectId(): string | undefined {
   const envPid = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
   if (envPid) return envPid;
-  const candidatePaths = [
-    FIREBASE_CONFIG_PATH,
-    path.join(path.dirname(new URL(import.meta.url).pathname), 'firebase-applet-config.json'),
-  ];
+  const candidatePaths = [FIREBASE_CONFIG_PATH];
+  try {
+    candidatePaths.push(
+      path.join(path.dirname(new URL(import.meta.url).pathname), 'firebase-applet-config.json')
+    );
+  } catch {
+    // Ignore non-file import.meta.url in bundled runtimes
+  }
   for (const cfgPath of candidatePaths) {
     try {
       if (fs.existsSync(cfgPath)) {
@@ -202,11 +212,88 @@ function loadFirebaseProjectId(): string | undefined {
 }
 
 const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
-const firebaseAdminApp = getFirebaseAdminApps().length
-  ? getFirebaseAdminApp()
-  : initializeFirebaseAdminApp(
+
+interface FirebaseAdminState {
+  app: FirebaseAdminApp | null;
+  ready: boolean;
+  error: string | null;
+}
+
+let cachedFirebaseAdminState: FirebaseAdminState | null = null;
+
+function getSafeFirebaseAdminState(): FirebaseAdminState {
+  if (cachedFirebaseAdminState?.ready && cachedFirebaseAdminState.app) {
+    return cachedFirebaseAdminState;
+  }
+  try {
+    const existingApps = getFirebaseAdminApps();
+    if (existingApps.length > 0) {
+      cachedFirebaseAdminState = {
+        app: getFirebaseAdminApp(),
+        ready: true,
+        error: null,
+      };
+      return cachedFirebaseAdminState;
+    }
+
+    const rawSaJson = (process.env.FIREBASE_SERVICE_ACCOUNT_KEY || '').trim();
+    if (rawSaJson) {
+      try {
+        const parsed = JSON.parse(rawSaJson) as {
+          project_id?: string;
+          client_email?: string;
+          private_key?: string;
+        };
+        if (parsed.client_email && parsed.private_key) {
+          const normalizedKey = parsed.private_key.replace(/\\n/g, '\n');
+          const projectId = parsed.project_id || FIREBASE_PROJECT_ID;
+          const app = initializeFirebaseAdminApp({
+            credential: firebaseAdminCert({
+              projectId,
+              clientEmail: parsed.client_email,
+              privateKey: normalizedKey,
+            }),
+            ...(projectId ? { projectId } : {}),
+          });
+          cachedFirebaseAdminState = { app, ready: true, error: null };
+          return cachedFirebaseAdminState;
+        }
+      } catch (saErr) {
+        console.error('[FIREBASE_ADMIN_INIT] Invalid FIREBASE_SERVICE_ACCOUNT_KEY JSON, falling back to projectId:', saErr);
+      }
+    }
+
+    const envClientEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
+    const envPrivateKey = (process.env.FIREBASE_PRIVATE_KEY || '').trim();
+    if (envClientEmail && envPrivateKey) {
+      try {
+        const app = initializeFirebaseAdminApp({
+          credential: firebaseAdminCert({
+            projectId: FIREBASE_PROJECT_ID,
+            clientEmail: envClientEmail,
+            privateKey: envPrivateKey.replace(/\\n/g, '\n'),
+          }),
+          ...(FIREBASE_PROJECT_ID ? { projectId: FIREBASE_PROJECT_ID } : {}),
+        });
+        cachedFirebaseAdminState = { app, ready: true, error: null };
+        return cachedFirebaseAdminState;
+      } catch (credErr) {
+        console.error('[FIREBASE_ADMIN_INIT] Invalid FIREBASE_CLIENT_EMAIL/FIREBASE_PRIVATE_KEY, falling back to projectId:', credErr);
+      }
+    }
+
+    const app = initializeFirebaseAdminApp(
       FIREBASE_PROJECT_ID ? { projectId: FIREBASE_PROJECT_ID } : undefined
     );
+    cachedFirebaseAdminState = { app, ready: true, error: null };
+    return cachedFirebaseAdminState;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Firebase Admin initialization failed';
+    console.error('[FIREBASE_ADMIN_INIT]', err);
+    cachedFirebaseAdminState = { app: null, ready: false, error: msg };
+    return cachedFirebaseAdminState;
+  }
+}
 
 function resolveSessionSecret(): string {
   const envSecret = (process.env.SESSION_SECRET || '').trim();
@@ -2361,9 +2448,11 @@ function normalizeUserRecord(raw: ManagedUserRecord): ManagedUserRecord {
 }
 
 function pruneExpiredSessions(user: ManagedUserRecord): boolean {
+  const list = Array.isArray(user.activeSessions) ? user.activeSessions : [];
   const now = Date.now();
-  const before = user.activeSessions.length;
-  user.activeSessions = user.activeSessions.filter((s) => {
+  const before = list.length;
+  user.activeSessions = list.filter((s) => {
+    if (!s || typeof s !== 'object') return false;
     const exp = new Date(s.expiresAt).getTime();
     return Number.isFinite(exp) && exp > now;
   });
@@ -2401,7 +2490,11 @@ function verifyPassword(password: string, storedHash: string): boolean {
 function loadAuthStore(): AuthStore {
   if (!fs.existsSync(AUTH_STORE_PATH)) {
     const initial: AuthStore = { admin: null, users: [] };
-    writeJsonAtomicSync(AUTH_STORE_PATH, initial);
+    try {
+      writeJsonAtomicSync(AUTH_STORE_PATH, initial);
+    } catch (err) {
+      console.error('[AUTH_STORE] Unable to initialize auth_store.json:', err);
+    }
     return initial;
   }
   try {
@@ -2493,20 +2586,35 @@ function sanitizeClientGlobalModelMeta(meta: GlobalModelMeta) {
 }
 
 function parseCookies(req: Request): Record<string, string> {
-  const header = String(req.header('cookie') || '');
-  const out: Record<string, string> = {};
-  if (!header) return out;
-  for (const part of header.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    const key = part.slice(0, idx).trim();
-    const rawVal = part.slice(idx + 1).trim();
-    if (!key) continue;
-    try {
-      out[key] = decodeURIComponent(rawVal);
-    } catch {
-      out[key] = rawVal;
+  const out = Object.create(null) as Record<string, string>;
+  try {
+    const rawHeader: unknown =
+      typeof req?.header === 'function' ? req.header('cookie') : req?.headers?.cookie;
+    const header =
+      typeof rawHeader === 'string'
+        ? rawHeader
+        : Array.isArray(rawHeader)
+          ? rawHeader.join(';')
+          : '';
+    if (!header) return out;
+    const bounded = header.length > 16384 ? header.slice(0, 16384) : header;
+    const parts = bounded.split(';');
+    const maxParts = Math.min(parts.length, 100);
+    for (let i = 0; i < maxParts; i++) {
+      const part = parts[i];
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const key = part.slice(0, idx).trim();
+      if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      const rawVal = part.slice(idx + 1).trim();
+      try {
+        out[key] = decodeURIComponent(rawVal);
+      } catch {
+        out[key] = rawVal;
+      }
     }
+  } catch (err) {
+    console.error('[AUTH parseCookies]', err);
   }
   return out;
 }
@@ -2519,52 +2627,106 @@ function isRequestHttps(req: Request): boolean {
   return Boolean(req.secure || forwardedProto === 'https');
 }
 
-function setSessionCookie(req: Request, res: Response, token: string): void {
-  const maxAgeSec = Math.floor(TOKEN_TTL_MS / 1000);
-  const https = isRequestHttps(req);
-  const attrs = [
-    `tricka4if_session=${encodeURIComponent(token)}`,
-    'Path=/',
-    'HttpOnly',
-    `Max-Age=${maxAgeSec}`,
-    https ? 'SameSite=None' : 'SameSite=Lax',
-  ];
-  const clearLegacyAttrs = [
-    'tna_session=',
-    'Path=/',
-    'HttpOnly',
-    'Max-Age=0',
-    https ? 'SameSite=None' : 'SameSite=Lax',
-  ];
-  if (https) {
-    attrs.push('Secure', 'Partitioned');
-    clearLegacyAttrs.push('Secure', 'Partitioned');
+function isCrossSiteIframeRequest(req: Request): boolean {
+  const fetchDest = String(req.header('sec-fetch-dest') || '').trim().toLowerCase();
+  const fetchSite = String(req.header('sec-fetch-site') || '').trim().toLowerCase();
+  const origin = String(req.header('origin') || '').trim().toLowerCase();
+  if (fetchDest === 'iframe' || fetchSite === 'cross-site') return true;
+  if (origin && (origin.includes('aistudio.google.com') || origin.includes('scf.usercontent.goog'))) {
+    return true;
   }
-  res.setHeader('Set-Cookie', [attrs.join('; '), clearLegacyAttrs.join('; ')]);
+  return false;
 }
 
-function clearSessionCookie(req: Request, res: Response): void {
-  const https = isRequestHttps(req);
-  const buildClear = (name: string) => {
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  try {
+    if (!res || res.headersSent) return;
+    const maxAgeSec = Math.floor(TOKEN_TTL_MS / 1000);
+    const https = isRequestHttps(req);
+    const useSecure = process.env.NODE_ENV === 'production' || https;
+    const crossSiteIframe = useSecure && isCrossSiteIframeRequest(req);
+    const sameSite = crossSiteIframe ? 'None' : 'Lax';
     const attrs = [
-      `${name}=`,
+      `tricka4if_session=${encodeURIComponent(token)}`,
+      'Path=/',
+      'HttpOnly',
+      `Max-Age=${maxAgeSec}`,
+      `SameSite=${sameSite}`,
+    ];
+    const clearLegacyAttrs = [
+      'tna_session=',
       'Path=/',
       'HttpOnly',
       'Max-Age=0',
-      https ? 'SameSite=None' : 'SameSite=Lax',
+      `SameSite=${sameSite}`,
     ];
-    if (https) attrs.push('Secure', 'Partitioned');
-    return attrs.join('; ');
-  };
-  res.setHeader('Set-Cookie', [buildClear('tricka4if_session'), buildClear('tna_session')]);
+    if (useSecure) {
+      attrs.push('Secure');
+      clearLegacyAttrs.push('Secure');
+      if (crossSiteIframe) {
+        attrs.push('Partitioned');
+        clearLegacyAttrs.push('Partitioned');
+      }
+    }
+    res.setHeader('Set-Cookie', [attrs.join('; '), clearLegacyAttrs.join('; ')]);
+  } catch (err) {
+    console.error('[AUTH setSessionCookie]', err);
+  }
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  try {
+    if (!res || res.headersSent) return;
+    const https = isRequestHttps(req);
+    const useSecure = process.env.NODE_ENV === 'production' || https;
+    const crossSiteIframe = useSecure && isCrossSiteIframeRequest(req);
+    const sameSite = crossSiteIframe ? 'None' : 'Lax';
+    const buildClear = (name: string) => {
+      const attrs = [
+        `${name}=`,
+        'Path=/',
+        'HttpOnly',
+        'Max-Age=0',
+        `SameSite=${sameSite}`,
+      ];
+      if (useSecure) {
+        attrs.push('Secure');
+        if (crossSiteIframe) attrs.push('Partitioned');
+      }
+      return attrs.join('; ');
+    };
+    res.setHeader('Set-Cookie', [buildClear('tricka4if_session'), buildClear('tna_session')]);
+  } catch (err) {
+    console.error('[AUTH clearSessionCookie]', err);
+  }
 }
 
 function extractRequestToken(req: Request): string {
-  const authHeader = String(req.header('authorization') || '');
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  if (match && match[1]) return match[1].trim();
-  const cookies = parseCookies(req);
-  return String(cookies.tricka4if_session || cookies.tna_session || '').trim();
+  try {
+    const authHeader = String(
+      (typeof req?.header === 'function' ? req.header('authorization') : req?.headers?.authorization) || ''
+    );
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (match && match[1]) {
+      const candidate = match[1].trim();
+      if (
+        candidate &&
+        candidate.length <= 8192 &&
+        candidate !== '__cookie__' &&
+        candidate !== 'null' &&
+        candidate !== 'undefined'
+      ) {
+        return candidate;
+      }
+    }
+    const cookies = parseCookies(req);
+    const cookieTok = String(cookies.tricka4if_session || cookies.tna_session || '').trim();
+    if (!cookieTok || cookieTok.length > 8192) return '';
+    return cookieTok;
+  } catch (err) {
+    console.error('[AUTH extractRequestToken]', err);
+    return '';
+  }
 }
 
 function enforceSameOriginCsrf(req: Request, res: Response, next: NextFunction): void {
@@ -2683,11 +2845,15 @@ function signAuthToken(payload: Omit<VerifiedTokenPayload, 'exp' | 'jti'> & { jt
 }
 
 function verifyAuthToken(token: string): VerifiedTokenPayload | null {
-  const parts = String(token || '').trim().split('.');
-  if (parts.length !== 2) return null;
-  const [payloadB64, sigB64] = parts;
-  if (!payloadB64 || !sigB64) return null;
   try {
+    if (!SESSION_SIGNING_SECRET) return null;
+    const clean = String(token || '').trim();
+    if (!clean || clean.length > 8192) return null;
+    const parts = clean.split('.');
+    if (parts.length !== 2) return null;
+    const [payloadB64, sigB64] = parts;
+    if (!payloadB64 || !sigB64 || payloadB64.length > 8192 || sigB64.length > 256) return null;
+
     const expectedSig = crypto
       .createHmac('sha256', SESSION_SIGNING_SECRET)
       .update(payloadB64)
@@ -2695,15 +2861,22 @@ function verifyAuthToken(token: string): VerifiedTokenPayload | null {
     const a = Buffer.from(sigB64, 'utf-8');
     const b = Buffer.from(expectedSig, 'utf-8');
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-    const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8')) as VerifiedTokenPayload;
+
+    const rawJson = Buffer.from(payloadB64, 'base64url').toString('utf-8');
+    const decoded = JSON.parse(rawJson) as VerifiedTokenPayload;
     if (
       !decoded ||
+      typeof decoded !== 'object' ||
+      Array.isArray(decoded) ||
       typeof decoded.sub !== 'string' ||
+      !decoded.sub.trim() ||
       (decoded.role !== 'admin' && decoded.role !== 'user') ||
       typeof decoded.jti !== 'string' ||
       decoded.jti.length < 8 ||
       typeof decoded.exp !== 'number' ||
-      decoded.exp <= Date.now()
+      !Number.isFinite(decoded.exp) ||
+      decoded.exp <= Date.now() ||
+      (decoded.ver !== undefined && (typeof decoded.ver !== 'number' || !Number.isFinite(decoded.ver)))
     ) {
       return null;
     }
@@ -2713,11 +2886,55 @@ function verifyAuthToken(token: string): VerifiedTokenPayload | null {
   }
 }
 
+async function verifyFirebaseAdminTokenSafely(
+  fbIdToken: string
+): Promise<
+  | { ok: true; decoded: Awaited<ReturnType<ReturnType<typeof getFirebaseAdminAuth>['verifyIdToken']>> }
+  | { ok: false; unavailable: boolean; code: string; message: string }
+> {
+  try {
+    const token = String(fbIdToken || '').trim();
+    if (!token || token.length < 20 || token.length > 8192 || token.split('.').length !== 3) {
+      return {
+        ok: false,
+        unavailable: false,
+        code: 'FIREBASE_TOKEN_MALFORMED',
+        message: 'Firebase ID token is missing or malformed.',
+      };
+    }
+    const state = getSafeFirebaseAdminState();
+    if (!state.ready || !state.app) {
+      return {
+        ok: false,
+        unavailable: true,
+        code: 'FIREBASE_ADMIN_UNAVAILABLE',
+        message: state.error || 'Firebase Admin SDK is not initialized.',
+      };
+    }
+    const decoded = await getFirebaseAdminAuth(state.app).verifyIdToken(token);
+    return { ok: true, decoded };
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code || 'FIREBASE_VERIFY_FAILED')
+        : 'FIREBASE_VERIFY_FAILED';
+    const message = err instanceof Error ? err.message : 'Firebase token verification failed.';
+    return { ok: false, unavailable: false, code, message };
+  }
+}
+
 async function tryVerifyFirebaseAdminHeader(req: Request, res: Response): Promise<boolean> {
   const fbIdToken = String(req.header('x-firebase-id-token') || '').trim();
   if (!fbIdToken || fbIdToken.length > 8192) return false;
   try {
-    const decoded = await getFirebaseAdminAuth(firebaseAdminApp).verifyIdToken(fbIdToken);
+    const result = await verifyFirebaseAdminTokenSafely(fbIdToken);
+    if (!result.ok) {
+      if (result.unavailable) {
+        console.error('[AUTH firebase-header] Firebase Admin unavailable:', result.message);
+      }
+      return false;
+    }
+    const decoded = result.decoded;
     const verifiedEmail = normalizeEmail(decoded.email);
     if (!decoded.email_verified || verifiedEmail !== ALLOWED_ADMIN_EMAIL) {
       return false;
@@ -2737,93 +2954,124 @@ async function tryVerifyFirebaseAdminHeader(req: Request, res: Response): Promis
       jti: freshToken.split('.')[0]?.slice(0, 16),
     };
     return true;
-  } catch {
+  } catch (err) {
+    console.error('[AUTH firebase-header]', err);
     return false;
   }
 }
 
 async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
-  const rawToken = extractRequestToken(req);
-  if (!rawToken) {
-    if (await tryVerifyFirebaseAdminHeader(req, res)) {
+  try {
+    let rawToken = '';
+    try {
+      rawToken = extractRequestToken(req);
+    } catch (tokErr) {
+      console.error('[AUTH requireAuth token-extract]', tokErr);
+      rawToken = '';
+    }
+
+    if (!rawToken) {
+      if (await tryVerifyFirebaseAdminHeader(req, res)) {
+        next();
+        return;
+      }
+      res.status(401).json({ detail: 'অনুগ্রহ করে আগে লগইন করুন।', code: 'AUTH_REQUIRED' });
+      return;
+    }
+
+    const payload = verifyAuthToken(rawToken);
+    if (!payload) {
+      if (await tryVerifyFirebaseAdminHeader(req, res)) {
+        next();
+        return;
+      }
+      res.status(401).json({ detail: 'লগইন সেশনের মেয়াদ শেষ বা টোকেন সঠিক নয়।', code: 'INVALID_TOKEN' });
+      return;
+    }
+
+    if (payload.role === 'admin') {
+      if (normalizeEmail(payload.email) !== ALLOWED_ADMIN_EMAIL) {
+        res.status(401).json({ detail: 'অ্যাডমিন সেশন অনুমোদিত নয়। পুনরায় গুগল সাইন-ইন করুন।', code: 'INVALID_TOKEN' });
+        return;
+      }
+      (req as AuthenticatedRequest).authUser = {
+        id: 'admin',
+        role: 'admin',
+        email: ALLOWED_ADMIN_EMAIL,
+        name: 'TRICK A4IF Admin',
+        jti: payload.jti,
+      };
       next();
       return;
     }
-    res.status(401).json({ detail: 'অনুগ্রহ করে আগে লগইন করুন।', code: 'AUTH_REQUIRED' });
-    return;
-  }
-  const payload = verifyAuthToken(rawToken);
-  if (!payload) {
-    if (await tryVerifyFirebaseAdminHeader(req, res)) {
-      next();
+
+    const store = loadAuthStore();
+    const user = store.users.find((u) => u.id === payload.sub);
+    if (!user) {
+      res.status(401).json({ detail: 'এই ইউজার অ্যাকাউন্টটি পাওয়া যায়নি বা সরিয়ে ফেলা হয়েছে।', code: 'USER_NOT_FOUND' });
       return;
     }
-    res.status(401).json({ detail: 'লগইন সেশনের মেয়াদ শেষ বা টোকেন সঠিক নয়।', code: 'INVALID_TOKEN' });
-    return;
-  }
-  const store = loadAuthStore();
-  if (payload.role === 'admin') {
-    if (normalizeEmail(payload.email) !== ALLOWED_ADMIN_EMAIL) {
-      res.status(401).json({ detail: 'অ্যাডমিন সেশন অনুমোদিত নয়। পুনরায় গুগল সাইন-ইন করুন।', code: 'INVALID_TOKEN' });
+    if ((user.tokenVersion || 1) !== payload.ver) {
+      res.status(401).json({ detail: 'পাসওয়ার্ড বা ডিভাইস সেশন পরিবর্তন হয়েছে, পুনরায় লগইন করুন।', code: 'SESSION_REVOKED' });
       return;
     }
+    const pruned = pruneExpiredSessions(user);
+    const activeSession = user.activeSessions.find((s) => s.jti === payload.jti);
+    if (!activeSession) {
+      if (pruned) {
+        try {
+          saveAuthStore(store);
+        } catch (saveErr) {
+          console.error('[AUTH requireAuth save-pruned]', saveErr);
+        }
+      }
+      res.status(401).json({ detail: 'এই ডিভাইসের সেশনটি বন্ধ বা রিমুভ করা হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।', code: 'SESSION_REVOKED' });
+      return;
+    }
+    const lastSeenMs = new Date(activeSession.lastSeenAt).getTime();
+    if (pruned || !Number.isFinite(lastSeenMs) || Date.now() - lastSeenMs > 60_000) {
+      activeSession.lastSeenAt = new Date().toISOString();
+      try {
+        saveAuthStore(store);
+      } catch (saveErr) {
+        console.error('[AUTH requireAuth touch-session]', saveErr);
+      }
+    }
+
+    const subState = computeSubscriptionState(user);
+    if (subState.effectiveStatus === 'paused') {
+      res.status(403).json({
+        detail: 'আপনার সাবস্ক্রিপশন অ্যাডমিন কর্তৃক সাময়িকভাবে স্থগিত (Paused) করা হয়েছে।',
+        code: 'SUBSCRIPTION_PAUSED',
+      });
+      return;
+    }
+    if (subState.effectiveStatus === 'expired') {
+      res.status(403).json({
+        detail: 'আপনার সাবস্ক্রিপশনের মেয়াদ শেষ হয়ে গেছে। নবায়ন করতে অ্যাডমিনের সাথে যোগাযোগ করুন।',
+        code: 'SUBSCRIPTION_EXPIRED',
+      });
+      return;
+    }
+
     (req as AuthenticatedRequest).authUser = {
-      id: 'admin',
-      role: 'admin',
-      email: ALLOWED_ADMIN_EMAIL,
-      name: 'TRICK A4IF Admin',
+      id: user.id,
+      role: 'user',
+      email: user.email,
+      name: user.name || 'শিক্ষার্থী',
       jti: payload.jti,
     };
     next();
-    return;
+  } catch (err) {
+    console.error('[AUTH requireAuth]', err);
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Authentication check failed',
+        detail: 'সেশন যাচাই করার সময় অভ্যন্তরীণ সার্ভার ত্রুটি ঘটেছে।',
+        code: 'AUTH_MIDDLEWARE_ERROR',
+      });
+    }
   }
-
-  const user = store.users.find((u) => u.id === payload.sub);
-  if (!user) {
-    res.status(401).json({ detail: 'এই ইউজার অ্যাকাউন্টটি পাওয়া যায়নি বা সরিয়ে ফেলা হয়েছে।', code: 'USER_NOT_FOUND' });
-    return;
-  }
-  if ((user.tokenVersion || 1) !== payload.ver) {
-    res.status(401).json({ detail: 'পাসওয়ার্ড বা ডিভাইস সেশন পরিবর্তন হয়েছে, পুনরায় লগইন করুন।', code: 'SESSION_REVOKED' });
-    return;
-  }
-  const pruned = pruneExpiredSessions(user);
-  const activeSession = user.activeSessions.find((s) => s.jti === payload.jti);
-  if (!activeSession) {
-    if (pruned) saveAuthStore(store);
-    res.status(401).json({ detail: 'এই ডিভাইসের সেশনটি বন্ধ বা রিমুভ করা হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।', code: 'SESSION_REVOKED' });
-    return;
-  }
-  const lastSeenMs = new Date(activeSession.lastSeenAt).getTime();
-  if (pruned || !Number.isFinite(lastSeenMs) || Date.now() - lastSeenMs > 60_000) {
-    activeSession.lastSeenAt = new Date().toISOString();
-    saveAuthStore(store);
-  }
-
-  const subState = computeSubscriptionState(user);
-  if (subState.effectiveStatus === 'paused') {
-    res.status(403).json({
-      detail: 'আপনার সাবস্ক্রিপশন অ্যাডমিন কর্তৃক সাময়িকভাবে স্থগিত (Paused) করা হয়েছে।',
-      code: 'SUBSCRIPTION_PAUSED',
-    });
-    return;
-  }
-  if (subState.effectiveStatus === 'expired') {
-    res.status(403).json({
-      detail: 'আপনার সাবস্ক্রিপশনের মেয়াদ শেষ হয়ে গেছে। নবায়ন করতে অ্যাডমিনের সাথে যোগাযোগ করুন।',
-      code: 'SUBSCRIPTION_EXPIRED',
-    });
-    return;
-  }
-
-  (req as AuthenticatedRequest).authUser = {
-    id: user.id,
-    role: 'user',
-    email: user.email,
-    name: user.name || 'শিক্ষার্থী',
-    jti: payload.jti,
-  };
-  next();
 }
 
 function requireAdmin(req: Request, res: Response, next: NextFunction): void {
@@ -5187,11 +5435,19 @@ async function synthesizeTtsInMemory(
 }
 
 function buildExpressApiApp() {
-  loadApiConfigRaw();
-  loadLessonProgress();
+  try {
+    loadApiConfigRaw();
+  } catch (err) {
+    console.error('[SERVER BOOT] loadApiConfigRaw warning:', err);
+  }
+  try {
+    loadLessonProgress();
+  } catch (err) {
+    console.error('[SERVER BOOT] loadLessonProgress warning:', err);
+  }
 
   const app = express();
-  app.set('trust proxy', true);
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use((req: Request, res: Response, next: NextFunction) => {
     const reqOrigin = String(req.header('origin') || '').trim();
@@ -5275,11 +5531,18 @@ function buildExpressApiApp() {
   app.use(enforceSameOriginCsrf);
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    const fbState = getSafeFirebaseAdminState();
+    const hasSessionSecret = Boolean((process.env.SESSION_SECRET || '').trim().length >= 16);
+    const hasAdminEmail = Boolean(ALLOWED_ADMIN_EMAIL && EMAIL_RE.test(ALLOWED_ADMIN_EMAIL));
     res.json({
       ok: true,
       service: 'TRICK A4IF CYBER TEAM — 3D Live HTML5 Tutor',
       firebaseProjectId: FIREBASE_PROJECT_ID || null,
-      hasSessionSecretEnv: Boolean((process.env.SESSION_SECRET || '').trim().length >= 16),
+      hasSessionSecret,
+      hasSessionSecretEnv: hasSessionSecret,
+      hasAdminEmail,
+      firebaseAdminReady: fbState.ready,
+      nodeVersion: process.version,
       hostingRuntime: process.env.VERCEL === '1' ? 'vercel-serverless' : 'node-server',
       timestamp: Date.now(),
     });
@@ -5489,7 +5752,27 @@ function buildExpressApiApp() {
     }
 
     try {
-      const decoded = await getFirebaseAdminAuth(firebaseAdminApp).verifyIdToken(idToken);
+      const verifyResult = await verifyFirebaseAdminTokenSafely(idToken);
+      if (!verifyResult.ok) {
+        if (verifyResult.unavailable) {
+          console.error('[AUTH /firebase-admin] Firebase Admin unavailable:', verifyResult.message);
+          res.status(500).json({
+            error: verifyResult.message,
+            detail: 'সার্ভারে Firebase Admin কনফিগারেশন প্রস্তুত নয়। Vercel Environment Variables পরীক্ষা করুন।',
+            code: verifyResult.code,
+          });
+          return;
+        }
+        recordAuthFailure(ipKey);
+        res.status(401).json({
+          error: verifyResult.message,
+          detail: 'ফায়ারবেস গুগল সাইন-ইন টোকেন যাচাই করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
+          code: verifyResult.code || 'FIREBASE_VERIFY_FAILED',
+        });
+        return;
+      }
+
+      const decoded = verifyResult.decoded;
       const verifiedEmail = normalizeEmail(decoded.email);
       if (!decoded.email_verified || verifiedEmail !== ALLOWED_ADMIN_EMAIL) {
         recordAuthFailure(ipKey);
@@ -5517,11 +5800,12 @@ function buildExpressApiApp() {
           email: ALLOWED_ADMIN_EMAIL,
         },
       });
-    } catch {
-      recordAuthFailure(ipKey);
-      res.status(401).json({
-        detail: 'ফায়ারবেস গুগল সাইন-ইন যাচাই করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
-        code: 'FIREBASE_VERIFY_FAILED',
+    } catch (err) {
+      console.error('[AUTH /firebase-admin]', err);
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Firebase admin login failed',
+        detail: 'ফায়ারবেস অ্যাডমিন সাইন-ইনে অভ্যন্তরীণ সার্ভার ত্রুটি ঘটেছে।',
+        code: 'FIREBASE_ADMIN_INTERNAL_ERROR',
       });
     }
   });
@@ -5677,61 +5961,296 @@ function buildExpressApiApp() {
     res.json({ loggedOut: true });
   });
 
-  app.get('/api/auth/me', requireAuth, (req: Request, res: Response) => {
-    const authUser = (req as AuthenticatedRequest).authUser!;
-    const currentRawToken = extractRequestToken(req);
-    const store = loadAuthStore();
-    if (authUser.role === 'admin') {
-      const issuedToken =
-        currentRawToken && verifyAuthToken(currentRawToken)
-          ? currentRawToken
-          : signAuthToken({
-              sub: 'admin',
-              role: 'admin',
-              email: ALLOWED_ADMIN_EMAIL,
-              ver: 1,
-            });
+  app.get('/api/auth/me', async (req: Request, res: Response) => {
+    try {
+      let hasSessionCookie = false;
+      try {
+        const parsedCookies = parseCookies(req);
+        hasSessionCookie = Boolean(parsedCookies.tricka4if_session || parsedCookies.tna_session);
+      } catch (cookieParseErr) {
+        console.error('[AUTH /me] Cookie parse error:', cookieParseErr);
+        hasSessionCookie = false;
+      }
+
+      let rawToken = '';
+      try {
+        rawToken = extractRequestToken(req);
+      } catch (tokenExtractErr) {
+        console.error('[AUTH /me] Token extraction error:', tokenExtractErr);
+        rawToken = '';
+      }
+
+      let payload: VerifiedTokenPayload | null = null;
+      if (rawToken) {
+        try {
+          payload = verifyAuthToken(rawToken);
+        } catch (hmacErr) {
+          console.error('[AUTH /me] HMAC token verification error:', hmacErr);
+          payload = null;
+        }
+      }
+
+      if (!payload) {
+        let fbAuthFailed = false;
+        let fbFailureCode = '';
+        try {
+          const fbIdToken = String(req.header('x-firebase-id-token') || '').trim();
+          if (fbIdToken) {
+            const fbRes = await verifyFirebaseAdminTokenSafely(fbIdToken);
+            if (fbRes.ok) {
+              const verifiedEmail = normalizeEmail(fbRes.decoded.email);
+              if (fbRes.decoded.email_verified && verifiedEmail === ALLOWED_ADMIN_EMAIL) {
+                let issuedToken = '';
+                try {
+                  issuedToken = signAuthToken({
+                    sub: 'admin',
+                    role: 'admin',
+                    email: ALLOWED_ADMIN_EMAIL,
+                    ver: 1,
+                  });
+                  setSessionCookie(req, res, issuedToken);
+                } catch (issueErr) {
+                  console.error('[AUTH /me] Admin session issue error:', issueErr);
+                  issuedToken = '';
+                }
+                if (issuedToken) {
+                  res.json({
+                    authenticated: true,
+                    token: issuedToken,
+                    user: {
+                      id: 'admin',
+                      role: 'admin' as AuthRole,
+                      name: 'TRICK A4IF Admin',
+                      email: ALLOWED_ADMIN_EMAIL,
+                    },
+                  });
+                  return;
+                }
+              } else {
+                fbAuthFailed = true;
+                fbFailureCode = 'ADMIN_EMAIL_FORBIDDEN';
+              }
+            } else {
+              fbAuthFailed = true;
+              fbFailureCode = fbRes.code || 'FIREBASE_VERIFY_FAILED';
+              if (fbRes.unavailable) {
+                console.error('[AUTH /me] Firebase Admin unavailable:', fbRes.message);
+              }
+            }
+          }
+        } catch (fbErr) {
+          console.error('[AUTH /me] Firebase ID token verification error:', fbErr);
+          fbAuthFailed = true;
+          fbFailureCode = 'FIREBASE_VERIFY_FAILED';
+        }
+
+        if (rawToken || hasSessionCookie) {
+          try {
+            clearSessionCookie(req, res);
+          } catch (clearErr) {
+            console.error('[AUTH /me] Clear session cookie error:', clearErr);
+          }
+        }
+        res.status(401).json({
+          authenticated: false,
+          user: null,
+          detail:
+            rawToken || fbAuthFailed
+              ? 'লগইন সেশনের মেয়াদ শেষ হয়েছে বা টোকেন সঠিক নয়।'
+              : 'সক্রিয় লগইন সেশন পাওয়া যায়নি।',
+          code: rawToken ? 'INVALID_TOKEN' : fbAuthFailed ? fbFailureCode || 'INVALID_TOKEN' : 'AUTH_REQUIRED',
+        });
+        return;
+      }
+
+      if (payload.role === 'admin') {
+        let adminEmailValid = false;
+        try {
+          adminEmailValid = normalizeEmail(payload.email) === ALLOWED_ADMIN_EMAIL;
+        } catch (adminCheckErr) {
+          console.error('[AUTH /me] Admin email check error:', adminCheckErr);
+          adminEmailValid = false;
+        }
+        if (!adminEmailValid) {
+          try {
+            clearSessionCookie(req, res);
+          } catch (clearErr) {
+            console.error('[AUTH /me] Clear admin cookie error:', clearErr);
+          }
+          res.status(401).json({
+            authenticated: false,
+            user: null,
+            detail: 'অ্যাডমিন সেশন অনুমোদিত নয়। পুনরায় গুগল সাইন-ইন করুন।',
+            code: 'INVALID_TOKEN',
+          });
+          return;
+        }
+        res.json({
+          authenticated: true,
+          token: rawToken,
+          user: {
+            id: 'admin',
+            role: 'admin' as AuthRole,
+            name: 'TRICK A4IF Admin',
+            email: ALLOWED_ADMIN_EMAIL,
+          },
+        });
+        return;
+      }
+
+      let store: AuthStore | null = null;
+      try {
+        store = loadAuthStore();
+      } catch (storeErr) {
+        console.error('[AUTH /me] Auth store load error:', storeErr);
+        try {
+          clearSessionCookie(req, res);
+        } catch {
+          // Ignore cookie clear error
+        }
+        res.status(401).json({
+          authenticated: false,
+          user: null,
+          detail: 'লগইন সেশনের মেয়াদ শেষ হয়েছে। পুনরায় লগইন করুন।',
+          code: 'INVALID_TOKEN',
+        });
+        return;
+      }
+
+      const user = store.users.find((u) => u.id === payload.sub);
+      if (!user) {
+        try {
+          clearSessionCookie(req, res);
+        } catch {
+          // Ignore cookie clear error
+        }
+        res.status(401).json({
+          authenticated: false,
+          user: null,
+          detail: 'এই ইউজার অ্যাকাউন্টটি পাওয়া যায়নি বা সরিয়ে ফেলা হয়েছে।',
+          code: 'USER_NOT_FOUND',
+        });
+        return;
+      }
+      if ((user.tokenVersion || 1) !== payload.ver) {
+        try {
+          clearSessionCookie(req, res);
+        } catch {
+          // Ignore cookie clear error
+        }
+        res.status(401).json({
+          authenticated: false,
+          user: null,
+          detail: 'পাসওয়ার্ড বা ডিভাইস সেশন পরিবর্তন হয়েছে, পুনরায় লগইন করুন।',
+          code: 'SESSION_REVOKED',
+        });
+        return;
+      }
+
+      let activeSession: ManagedUserRecord['activeSessions'][number] | undefined;
+      try {
+        const pruned = pruneExpiredSessions(user);
+        activeSession = user.activeSessions.find((s) => s.jti === payload.jti);
+        if (!activeSession && pruned) {
+          try {
+            saveAuthStore(store);
+          } catch (saveErr) {
+            console.error('[AUTH /me] Failed to save pruned sessions:', saveErr);
+          }
+        }
+      } catch (sessionCheckErr) {
+        console.error('[AUTH /me] Session lookup error:', sessionCheckErr);
+        activeSession = undefined;
+      }
+
+      if (!activeSession) {
+        try {
+          clearSessionCookie(req, res);
+        } catch {
+          // Ignore cookie clear error
+        }
+        res.status(401).json({
+          authenticated: false,
+          user: null,
+          detail: 'এই ডিভাইসের সেশনটি বন্ধ বা রিমুভ করা হয়েছে।',
+          code: 'SESSION_REVOKED',
+        });
+        return;
+      }
+
+      let subState: ReturnType<typeof computeSubscriptionState>;
+      try {
+        subState = computeSubscriptionState(user);
+      } catch (subErr) {
+        console.error('[AUTH /me] Subscription computation error:', subErr);
+        res.status(401).json({
+          authenticated: false,
+          user: null,
+          detail: 'সদস্যপদ যাচাই করা যায়নি, পুনরায় লগইন করুন।',
+          code: 'INVALID_TOKEN',
+        });
+        return;
+      }
+
+      if (subState.effectiveStatus === 'paused') {
+        res.status(403).json({
+          authenticated: false,
+          user: null,
+          detail: 'আপনার সাবস্ক্রিপশন অ্যাডমিন কর্তৃক সাময়িকভাবে স্থগিত (Paused) করা হয়েছে।',
+          code: 'SUBSCRIPTION_PAUSED',
+        });
+        return;
+      }
+      if (subState.effectiveStatus === 'expired') {
+        res.status(403).json({
+          authenticated: false,
+          user: null,
+          detail: 'আপনার সাবস্ক্রিপশনের মেয়াদ শেষ হয়ে গেছে।',
+          code: 'SUBSCRIPTION_EXPIRED',
+        });
+        return;
+      }
+
+      let progress: LessonProgressStore | null = null;
+      try {
+        progress = loadLessonProgress(user.id);
+      } catch (progErr) {
+        console.error('[AUTH /me] loadLessonProgress fallback:', progErr);
+      }
+
       res.json({
         authenticated: true,
-        token: issuedToken,
+        token: rawToken || undefined,
         user: {
-          id: 'admin',
-          role: 'admin' as AuthRole,
-          name: 'TRICK A4IF Admin',
-          email: authUser.email,
+          id: user.id,
+          role: 'user' as AuthRole,
+          name: progress?.studentProfile?.name || user.name || 'শিক্ষার্থী',
+          email: user.email,
+          gender: progress?.studentProfile?.gender || user.gender || '',
+          studyClass: progress?.studentProfile?.studyClass || user.studyClass || '',
+          codingLevel: progress?.studentProfile?.codingLevel || user.codingLevel || 'none',
+          hobby: progress?.studentProfile?.hobby || user.hobby || '',
+          subscriptionStatus: user.subscriptionStatus,
+          subscriptionExpiresAt: user.subscriptionExpiresAt,
+          effectiveSubscriptionStatus: subState.effectiveStatus,
+          remainingDays: subState.remainingDays,
+          isLifetime: subState.isLifetime,
+          maxDevices: user.maxDevices || 1,
+          activeDevicesCount: user.activeSessions.length,
         },
       });
-      return;
+    } catch (err) {
+      console.error('[AUTH /me]', err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          authenticated: false,
+          user: null,
+          error: err instanceof Error ? err.message : 'Internal server error',
+          detail: 'সেশন যাচাই করার সময় অভ্যন্তরীণ সার্ভার ত্রুটি ঘটেছে।',
+          code: 'AUTH_ME_INTERNAL_ERROR',
+        });
+      }
     }
-    const user = store.users.find((u) => u.id === authUser.id);
-    if (!user) {
-      res.status(401).json({ detail: 'User not found' });
-      return;
-    }
-    pruneExpiredSessions(user);
-    const subState = computeSubscriptionState(user);
-    const progress = loadLessonProgress(user.id);
-    res.json({
-      authenticated: true,
-      token: currentRawToken || undefined,
-      user: {
-        id: user.id,
-        role: 'user' as AuthRole,
-        name: progress.studentProfile?.name || user.name || 'শিক্ষার্থী',
-        email: user.email,
-        gender: progress.studentProfile?.gender || user.gender || '',
-        studyClass: progress.studentProfile?.studyClass || user.studyClass || '',
-        codingLevel: progress.studentProfile?.codingLevel || user.codingLevel || 'none',
-        hobby: progress.studentProfile?.hobby || user.hobby || '',
-        subscriptionStatus: user.subscriptionStatus,
-        subscriptionExpiresAt: user.subscriptionExpiresAt,
-        effectiveSubscriptionStatus: subState.effectiveStatus,
-        remainingDays: subState.remainingDays,
-        isLifetime: subState.isLifetime,
-        maxDevices: user.maxDevices || 1,
-        activeDevicesCount: user.activeSessions.length,
-      },
-    });
   });
 
   // --- ADMIN CONTROL PANEL ROUTES (STRICTLY ADMIN ONLY) ---
@@ -8999,7 +9518,7 @@ function buildExpressApiApp() {
     res.status(404).json({ detail: 'API endpoint not found.', code: 'API_NOT_FOUND' });
   });
 
-  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) {
       next(err);
       return;
@@ -9017,7 +9536,9 @@ function buildExpressApiApp() {
       res.status(400).json({ detail: 'অবৈধ JSON রিকোয়েস্ট বডি।', code: 'MALFORMED_JSON' });
       return;
     }
+    console.error(`[EXPRESS ERROR] ${req.method} ${req.path}`, err);
     res.status(500).json({
+      error: err instanceof Error ? err.message : 'Internal server error',
       detail: 'অভ্যন্তরীণ সার্ভার ত্রুটি ঘটেছে।',
       code: 'INTERNAL_SERVER_ERROR',
     });

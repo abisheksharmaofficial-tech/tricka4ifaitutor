@@ -3,6 +3,7 @@ import {
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
+  onAuthStateChanged,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -183,32 +184,78 @@ async function finalizeAuthorizedAdminUser(user: User): Promise<{
   return { idToken, email: ALLOWED_ADMIN_EMAIL, uid: user.uid };
 }
 
-export async function completeAdminRedirectSignIn(): Promise<{
+let redirectResolutionPromise: Promise<{
+  idToken: string;
+  email: string;
+  uid: string;
+} | null> | null = null;
+
+async function waitForFirebaseUser(): Promise<User | null> {
+  if (typeof auth.authStateReady === 'function') {
+    await auth.authStateReady();
+    if (auth.currentUser) return auth.currentUser;
+  }
+  return await new Promise<User | null>((resolve) => {
+    let settled = false;
+    let unsub: (() => void) | null = null;
+    const done = (u: User | null) => {
+      if (settled) return;
+      settled = true;
+      if (unsub) {
+        try {
+          unsub();
+        } catch {
+          // Ignore unsubscribe timing edge case
+        }
+      }
+      resolve(u);
+    };
+    const timer = window.setTimeout(() => done(auth.currentUser), 2500);
+    unsub = onAuthStateChanged(
+      auth,
+      (u) => {
+        window.clearTimeout(timer);
+        done(u);
+      },
+      () => {
+        window.clearTimeout(timer);
+        done(null);
+      }
+    );
+  });
+}
+
+export function completeAdminRedirectSignIn(): Promise<{
   idToken: string;
   email: string;
   uid: string;
 } | null> {
-  try {
-    const cred = await getRedirectResult(auth);
-    if (!cred?.user) return null;
-    return await finalizeAuthorizedAdminUser(cred.user);
-  } catch (err) {
-    const code = (err as { code?: string })?.code || '';
-    if (code === 'auth/unauthorized-domain' && typeof window !== 'undefined') {
-      throw new Error(
-        `এই ডোমেইনটি (${window.location.hostname}) Firebase Authorized Domains-এ যুক্ত নেই। Firebase Console -> Authentication -> Settings -> Authorized domains-এ ডোমেইনটি যোগ করুন।`
-      );
-    }
-    throw err;
+  if (redirectResolutionPromise) {
+    return redirectResolutionPromise;
   }
+  redirectResolutionPromise = (async () => {
+    try {
+      const cred = await getRedirectResult(auth);
+      if (cred?.user) {
+        return await finalizeAuthorizedAdminUser(cred.user);
+      }
+      return null;
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/unauthorized-domain' && typeof window !== 'undefined') {
+        throw new Error(
+          `এই ডোমেইনটি (${window.location.hostname}) Firebase Authorized Domains-এ যুক্ত নেই। Firebase Console -> Authentication -> Settings -> Authorized domains-এ ডোমেইনটি যোগ করুন।`
+        );
+      }
+      throw err;
+    }
+  })();
+  return redirectResolutionPromise;
 }
 
 export async function getFreshAdminFirebaseIdToken(forceRefresh = false): Promise<string | null> {
   try {
-    if (typeof auth.authStateReady === 'function') {
-      await auth.authStateReady();
-    }
-    const user = auth.currentUser;
+    const user = await waitForFirebaseUser();
     if (!isAuthorizedConnectedAdmin(user)) return null;
     return await user!.getIdToken(forceRefresh);
   } catch {

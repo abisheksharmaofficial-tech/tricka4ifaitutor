@@ -65,7 +65,11 @@ import { ApiSettingsModal } from './components/ApiSettingsModal';
 import { ClassSetupModal, type ClassSetupTab } from './components/ClassSetupModal';
 import { LiveCameraPanel } from './components/LiveCameraPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { getFreshAdminFirebaseIdToken, signOutFirebaseAdmin } from './firebase';
+import {
+  completeAdminRedirectSignIn,
+  getFreshAdminFirebaseIdToken,
+  signOutFirebaseAdmin,
+} from './firebase';
 import { HTML5_MODULES, MODULE_CATEGORIES, WEEKDAY_LABELS } from './data/modules';
 import { MASTER_BRAIN_PRESETS, getMasterBrainPreset } from './data/brainPresets';
 import { CLASS_PHASES, buildDefaultCurriculum } from './data/subjects';
@@ -5925,6 +5929,53 @@ function AppShell() {
   const restoreSession = useCallback(async () => {
     setAuthStatusLoading(true);
     try {
+      let redirectNotice = '';
+      try {
+        const redirectResult = await completeAdminRedirectSignIn();
+        if (redirectResult?.idToken) {
+          const fbRes = await fetch('/api/auth/firebase-admin', {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Firebase-Id-Token': redirectResult.idToken,
+            },
+            body: JSON.stringify({ idToken: redirectResult.idToken }),
+          });
+          const fbData = await fbRes.json().catch(() => ({}));
+          if (!fbRes.ok || !fbData?.user) {
+            const errCode = fbData?.code ? ` [${fbData.code}]` : '';
+            const errDetail = fbData?.detail || fbData?.error || `HTTP ${fbRes.status}`;
+            throw new Error(`অ্যাডমিন গুগল যাচাই ব্যর্থ হয়েছে${errCode}: ${errDetail}`);
+          }
+          const nextTok = String(fbData.token || '__cookie__');
+          const meVerifyRes = await fetch('/api/auth/me', {
+            credentials: 'include',
+            headers: {
+              ...(nextTok !== '__cookie__' ? { Authorization: `Bearer ${nextTok}` } : {}),
+              'X-Firebase-Id-Token': redirectResult.idToken,
+            },
+          });
+          const meVerifyData = await meVerifyRes.json().catch(() => ({}));
+          if (meVerifyRes.ok && meVerifyData?.user && meVerifyData?.authenticated !== false) {
+            const verifiedTok = String(meVerifyData.token || nextTok);
+            setAuthToken(verifiedTok);
+            saveStoredAuthToken(verifiedTok);
+            setAuthUser(meVerifyData.user as AuthUser);
+            setAuthNotice('');
+            return;
+          }
+          const meCode = meVerifyData?.code ? ` [${meVerifyData.code}]` : '';
+          const meDetail = meVerifyData?.detail || meVerifyData?.error || `HTTP ${meVerifyRes.status}`;
+          throw new Error(`অ্যাডমিন সেশন যাচাই ব্যর্থ হয়েছে${meCode}: ${meDetail}`);
+        }
+      } catch (redirectErr) {
+        redirectNotice =
+          redirectErr instanceof Error
+            ? redirectErr.message
+            : 'গুগল রিডাইরেক্ট সাইন-ইন সম্পন্ন করা যায়নি।';
+      }
+
       const storedTok = readStoredAuthToken();
       const cachedFbTok = await getFreshAdminFirebaseIdToken(false).catch(() => null);
       const hdrs: Record<string, string> = {};
@@ -5941,6 +5992,7 @@ function AppShell() {
         setAuthToken(nextTok);
         saveStoredAuthToken(nextTok);
         setAuthUser(data.user as AuthUser);
+        setAuthNotice('');
         return;
       }
 
@@ -5962,15 +6014,34 @@ function AppShell() {
           setAuthToken(recoveredTok);
           saveStoredAuthToken(recoveredTok);
           setAuthUser(fbData.user as AuthUser);
+          setAuthNotice('');
           return;
+        }
+        if (fbRes.status >= 400) {
+          const fbCode = fbData?.code ? ` [${fbData.code}]` : '';
+          const fbDetail = fbData?.detail || fbData?.error || `HTTP ${fbRes.status}`;
+          redirectNotice = redirectNotice || `অ্যাডমিন সেশন পুনরুদ্ধার ব্যর্থ${fbCode}: ${fbDetail}`;
         }
       }
 
       saveStoredAuthToken('');
       setAuthToken('');
       setAuthUser(null);
-    } catch {
-      // Ignore transient error; LoginScreen handles sign-in
+      if (redirectNotice) {
+        setAuthNotice(redirectNotice);
+      } else if (res.status >= 500) {
+        const errCode = data?.code ? ` [${data.code}]` : '';
+        const errDetail = data?.detail || data?.error || `HTTP ${res.status}`;
+        setAuthNotice(`সার্ভার ত্রুটি${errCode}: ${errDetail}`);
+      } else if (res.status === 403 && data?.detail) {
+        setAuthNotice(String(data.detail));
+      }
+    } catch (err) {
+      saveStoredAuthToken('');
+      setAuthToken('');
+      setAuthUser(null);
+      const errMsg = err instanceof Error ? err.message : 'সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি।';
+      setAuthNotice(`সেশন যাচাই করা যায়নি: ${errMsg}`);
     } finally {
       setAuthStatusLoading(false);
     }

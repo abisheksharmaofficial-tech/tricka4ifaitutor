@@ -1,0 +1,127 @@
+{
+  "entities": {
+    "AdminOwnerConfig": {
+      "title": "AdminOwnerConfig",
+      "description": "Single bootstrap-locked owner record claiming the connected Firebase admin identity without hardcoding emails.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 120
+        },
+        "claimedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "ownerEmail", "claimedAt", "updatedAt"]
+    },
+    "AdminAccount": {
+      "title": "AdminAccount",
+      "description": "Connected Firebase admin identity record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "GlobalModelConfig": {
+      "title": "GlobalModelConfig",
+      "description": "Metadata and lock state for the admin-uploaded 3D tutor avatar model shared with all students.",
+      "type": "object",
+      "properties": {
+        "hasModel": {
+          "type": "boolean"
+        },
+        "filename": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9._\\- ()]{0,128}$"
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 64,
+          "enum": ["model/gltf-binary", "model/gltf+json", "application/octet-stream"]
+        },
+        "sizeBytes": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 52428800
+        },
+        "locked": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedBy": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "hasModel",
+        "filename",
+        "mimeType",
+        "sizeBytes",
+        "locked",
+        "version",
+        "ownerUid",
+        "updatedBy",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminAccount" },
+      "description": "Authorized Firebase admin identity document keyed by Firebase Auth UID."
+    },
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/GlobalModelConfig" },
+      "description": "App-level owner claim (admin_owner) and global 3D tutor model config (global_model)."
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "projectId": "tricka4ifaitutor",
+  "appId": "1:650365849664:web:22b0858db14dab94c68fa5",
+  "apiKey": "AIzaSyBdizgnWbyLLruAbXx3dSYddpGFjFoNA_M",
+  "authDomain": "tricka4ifaitutor.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "databaseURL": "https://tricka4ifaitutor-default-rtdb.firebaseio.com",
+  "storageBucket": "tricka4ifaitutor.firebasestorage.app",
+  "messagingSenderId": "650365849664",
+  "measurementId": "G-HH8FGK06VL",
+  "oAuthClientId": "",
+  "recaptchaSiteKey": ""
+}

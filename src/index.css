@@ -1,0 +1,209 @@
+@import "tailwindcss";
+
+@layer base {
+  :root,
+  html[data-hud="jarvis"] {
+    --font-display: 'Orbitron', 'Outfit', sans-serif;
+    --font-sans: 'Hind Siliguri', 'Plus Jakarta Sans', sans-serif;
+    --font-mono: 'JetBrains Mono', monospace;
+    --surface-base: #02050b;
+    --surface-panel: rgba(4, 12, 24, 0.78);
+    --surface-elevated: rgba(8, 20, 38, 0.86);
+    --border-subtle: rgba(0, 229, 255, 0.24);
+    --border-hover: rgba(0, 229, 255, 0.55);
+    --hud-primary: #00e5ff;
+    --hud-secondary: #38bdf8;
+    --hud-glow: rgba(0, 229, 255, 0.42);
+    --hud-soft: rgba(0, 229, 255, 0.11);
+    --hud-border: rgba(0, 229, 255, 0.34);
+    --hud-panel: rgba(4, 12, 24, 0.78);
+    --hud-text: #e0f7ff;
+    --hud-muted: #7aa7c2;
+    --hud-stage-bg: radial-gradient(circle at 50% 48%, rgba(0, 229, 255, 0.16) 0%, rgba(2, 12, 28, 0.88) 48%, #02050b 100%);
+  }
+
+  html[data-hud="stark"] {
+    --surface-base: #060408;
+    --surface-panel: rgba(18, 12, 14, 0.82);
+    --surface-elevated: rgba(28, 18, 20, 0.88);
+    --border-subtle: rgba(245, 185, 66, 0.26);
+    --border-hover: rgba(245, 185, 66, 0.55);
+    --hud-primary: #f5b942;
+    --hud-secondary: #ff4d6d;
+    --hud-glow: rgba(245, 185, 66, 0.44);
+    --hud-soft: rgba(245, 185, 66, 0.12);
+    --hud-border: rgba(245, 185, 66, 0.36);
+    --hud-panel: rgba(18, 12, 14, 0.82);
+    --hud-text: #fff7e6;
+    --hud-muted: #b89f82;
+    --hud-stage-bg: radial-gradient(circle at 50% 48%, rgba(245, 185, 66, 0.16) 0%, rgba(24, 12, 18, 0.88) 48%, #060408 100%);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--surface-base);
+    color: var(--hud-text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    transition: background-color 0.3s ease;
+  }
+
+  select,
+  input,
+  textarea {
+    transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+  }
+
+  select:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  button:focus-visible {
+    outline: 2px solid var(--hud-border);
+    outline-offset: 1px;
+  }
+}
+
+.font-display,
+.font-hud {
+  font-family: var(--font-display);
+  letter-spacing: 0.03em;
+}
+
+.font-mono-tabular,
+.font-mono-hud {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* JARVIS Cyberpunk Sci-Fi HUD Surfaces */
+.obsidian-shell-bg {
+  background-color: var(--surface-base);
+  background-image: var(--hud-stage-bg);
+}
+
+.hud-glass {
+  background: var(--hud-panel);
+  border: 1px solid var(--hud-border);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 0 28px -8px var(--hud-glow), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  clip-path: polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px);
+}
+
+.hud-card {
+  background: var(--hud-panel);
+  border: 1px solid var(--hud-border);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 0 24px -10px var(--hud-glow), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
+  transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.hud-card:hover {
+  border-color: var(--hud-primary);
+  box-shadow: 0 0 28px -6px var(--hud-glow);
+}
+
+.hud-pill {
+  background: var(--hud-soft);
+  border: 1px solid var(--hud-border);
+  color: var(--hud-primary);
+  box-shadow: 0 0 16px -4px var(--hud-glow);
+}
+
+.hud-btn-core {
+  background: linear-gradient(135deg, var(--hud-primary), var(--hud-secondary));
+  color: #030712;
+  box-shadow: 0 0 24px -4px var(--hud-glow);
+}
+
+.hud-scanlines {
+  background-image: repeating-linear-gradient(
+    0deg,
+    rgba(255, 255, 255, 0.018) 0px,
+    rgba(255, 255, 255, 0.018) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+}
+
+.glass-panel {
+  background: var(--surface-panel);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.glass-panel:hover {
+  border-color: var(--border-hover);
+}
+
+/* Rotating Arc-Reactor HUD Reticles */
+@keyframes hudSpinSlow {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes hudSpinRev {
+  from { transform: rotate(360deg); }
+  to { transform: rotate(0deg); }
+}
+.hud-spin-slow {
+  animation: hudSpinSlow 28s linear infinite;
+}
+.hud-spin-rev {
+  animation: hudSpinRev 20s linear infinite;
+}
+
+/* Live Hands-Free Mic Pulse Ring */
+@keyframes liveMicPulse {
+  0%, 100% { box-shadow: 0 0 0 0 var(--hud-glow), 0 0 20px -2px var(--hud-glow); }
+  50% { box-shadow: 0 0 0 8px rgba(0, 229, 255, 0), 0 0 32px 2px var(--hud-glow); }
+}
+.hud-live-pulse {
+  animation: liveMicPulse 1.8s ease-in-out infinite;
+}
+
+/* Tactile HUD buttons */
+.btn-glossy {
+  position: relative;
+  overflow: hidden;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: transform 0.1s ease, background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease, box-shadow 0.16s ease;
+}
+
+.btn-glossy:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.btn-glossy:active:not(:disabled) {
+  transform: translateY(0) scale(0.98);
+}
+
+.btn-primary-neon {
+  box-shadow: 0 0 18px -4px var(--hud-glow), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+/* Sleek HUD scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--hud-border);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--hud-primary);
+}

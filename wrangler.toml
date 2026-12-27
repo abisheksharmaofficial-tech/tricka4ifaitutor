@@ -1,0 +1,23 @@
+name = "tricka4ifaitutor"
+main = "worker.ts"
+compatibility_date = "2025-12-01"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/model.glb", "/__/auth/*", "/__/firebase/*"]
+
+[vars]
+API_BACKEND_URL = "https://tricka4ifaitutor.vercel.app"
+VITE_FIREBASE_API_KEY = "AIzaSyBdizgnWbyLLruAbXx3dSYddpGFjFoNA_M"
+VITE_FIREBASE_AUTH_DOMAIN = "tricka4ifaitutor.firebaseapp.com"
+VITE_FIREBASE_PROJECT_ID = "tricka4ifaitutor"
+VITE_FIREBASE_STORAGE_BUCKET = "tricka4ifaitutor.firebasestorage.app"
+VITE_FIREBASE_MESSAGING_SENDER_ID = "650365849664"
+VITE_FIREBASE_APP_ID = "1:650365849664:web:22b0858db14dab94c68fa5"
+VITE_FIREBASE_DATABASE_ID = "(default)"
+
+[[r2_buckets]]
+binding = "MODEL_BUCKET"
+bucket_name = "tricka4if-models"

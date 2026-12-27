@@ -1,0 +1,266 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny every path not explicitly authorized below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() >= 5
+        && email.size() <= 120
+        && email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$');
+    }
+
+    function isSafeModelFilename(name) {
+      return name is string
+        && name.size() <= 128
+        && name.matches('^[a-zA-Z0-9._\\- ()]{0,128}$')
+        && !name.matches('.*\\.\\..*');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.uid is string
+        && request.auth.uid.size() >= 4
+        && request.auth.uid.size() <= 128
+        && request.auth.token.email_verified == true
+        && isValidEmail(request.auth.token.email);
+    }
+
+    function hasClaimedOwner() {
+      return exists(/databases/$(database)/documents/app_config/admin_owner);
+    }
+
+    function isPrimaryOwner() {
+      return isSignedIn()
+        && hasClaimedOwner()
+        && get(/databases/$(database)/documents/app_config/admin_owner).data.ownerUid == request.auth.uid
+        && get(/databases/$(database)/documents/app_config/admin_owner).data.ownerEmail == request.auth.token.email;
+    }
+
+    // Strict RLS: verify both document existence AND matching uid/email binding
+    function isRegisteredAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.uid == request.auth.uid
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.email == request.auth.token.email;
+    }
+
+    function isBootstrappedAdmin() {
+      return isPrimaryOwner() || isRegisteredAdmin();
+    }
+
+    function isValidAdminOwnerDoc(data) {
+      return data.keys().hasAll(['ownerUid', 'ownerEmail', 'claimedAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'ownerEmail', 'claimedAt', 'updatedAt'])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.ownerUid.size() >= 4
+        && isValidEmail(data.ownerEmail)
+        && data.ownerEmail == request.auth.token.email
+        && data.claimedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminDoc(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid.size() >= 4
+        && isValidEmail(data.email)
+        && data.email == request.auth.token.email
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGlobalModelDoc(data) {
+      return data.keys().hasAll([
+          'hasModel', 'filename', 'mimeType', 'sizeBytes',
+          'locked', 'version', 'ownerUid', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'hasModel', 'filename', 'mimeType', 'sizeBytes',
+          'locked', 'version', 'ownerUid', 'updatedBy', 'updatedAt', 'modelUrl'
+        ])
+        && (!('modelUrl' in data) || (data.modelUrl is string && data.modelUrl.size() <= 512 && (data.modelUrl == '' || data.modelUrl.matches('^https://.*'))))
+        && data.hasModel is bool
+        && isSafeModelFilename(data.filename)
+        && data.mimeType is string
+        && data.mimeType in ['model/gltf-binary', 'model/gltf+json', 'application/octet-stream']
+        && data.sizeBytes is number
+        && data.sizeBytes >= 0
+        && data.sizeBytes <= 52428800
+        && data.locked is bool
+        && data.version is number
+        && data.version >= 0
+        && data.version <= 1000000
+        && isValidId(data.ownerUid)
+        && isValidEmail(data.updatedBy)
+        && data.updatedBy == request.auth.token.email
+        && data.updatedAt is timestamp;
+    }
+
+    // Strict Row-Level Security for /admins/{adminId}
+    match /admins/{adminId} {
+      allow get: if isSignedIn()
+        && isValidId(adminId)
+        && adminId == request.auth.uid
+        && (resource == null
+          || (existing().uid == request.auth.uid
+            && existing().email == request.auth.token.email));
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(adminId)
+        && adminId == request.auth.uid
+        && isPrimaryOwner()
+        && isValidAdminDoc(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isBootstrappedAdmin()
+        && isValidId(adminId)
+        && adminId == request.auth.uid
+        && existing().uid == request.auth.uid
+        && isValidAdminDoc(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Strict Row-Level Security for /app_config/{configId}
+    match /app_config/{configId} {
+      allow get: if isValidId(configId)
+        && ((configId == 'admin_owner' && isSignedIn())
+          || (configId == 'global_model'
+            && isBootstrappedAdmin()
+            && (resource == null
+              || !('ownerUid' in existing())
+              || existing().ownerUid == request.auth.uid
+              || isPrimaryOwner())));
+      allow list: if false;
+      allow create: if isValidId(configId)
+        && ((configId == 'admin_owner'
+            && isSignedIn()
+            && !hasClaimedOwner()
+            && isValidAdminOwnerDoc(incoming())
+            && incoming().claimedAt == request.time
+            && incoming().updatedAt == request.time)
+          || (configId == 'global_model'
+            && isBootstrappedAdmin()
+            && isValidGlobalModelDoc(incoming())
+            && incoming().ownerUid == request.auth.uid
+            && incoming().updatedAt == request.time));
+      allow update: if isValidId(configId)
+        && ((configId == 'admin_owner'
+            && isPrimaryOwner()
+            && isValidAdminOwnerDoc(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'updatedAt'])
+            && incoming().ownerUid == existing().ownerUid
+            && incoming().claimedAt == existing().claimedAt
+            && incoming().updatedAt == request.time)
+          || (configId == 'global_model'
+            && isBootstrappedAdmin()
+            && (!('ownerUid' in existing())
+              || existing().ownerUid == request.auth.uid
+              || isPrimaryOwner())
+            && isValidGlobalModelDoc(incoming())
+            // Prevent hijacking ownerUid on existing records
+            && (!('ownerUid' in existing()) || incoming().ownerUid == existing().ownerUid)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'hasModel',
+              'filename',
+              'mimeType',
+              'sizeBytes',
+              'locked',
+              'version',
+              'ownerUid',
+              'updatedBy',
+              'updatedAt',
+              'modelUrl'
+            ])
+            && incoming().updatedAt == request.time));
+      allow delete: if isValidId(configId)
+        && configId == 'global_model'
+        && (isPrimaryOwner()
+          || (isBootstrappedAdmin() && existing().ownerUid == request.auth.uid));
+    }
+
+    function isValidStudentDirectoryDoc(data) {
+      return data.keys().hasAll([
+          'id', 'email', 'name', 'subscriptionStatus',
+          'effectiveSubscriptionStatus', 'isLifetime', 'maxDevices',
+          'activeDevicesCount', 'totalXp', 'ownerUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'email', 'name', 'subscriptionStatus',
+          'effectiveSubscriptionStatus', 'subscriptionExpiresAt',
+          'isLifetime', 'maxDevices', 'activeDevicesCount',
+          'totalXp', 'createdAt', 'lastLoginAt', 'ownerUid', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidEmail(data.email)
+        && data.name is string && data.name.size() <= 120
+        && data.subscriptionStatus in ['active', 'paused']
+        && data.effectiveSubscriptionStatus in ['active', 'paused', 'expired']
+        && data.isLifetime is bool
+        && data.maxDevices is number && data.maxDevices >= 1 && data.maxDevices <= 20
+        && data.activeDevicesCount is number && data.activeDevicesCount >= 0 && data.activeDevicesCount <= 20
+        && data.totalXp is number && data.totalXp >= 0
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
+    // Tenant-isolated student directory (admin-managed, strict schema, no plaintext passwords)
+    match /students/{studentId} {
+      allow get: if isValidId(studentId)
+        && (isBootstrappedAdmin()
+          || (isSignedIn() && studentId == request.auth.uid && existing().ownerUid == request.auth.uid));
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(studentId)
+        && isBootstrappedAdmin()
+        && isValidStudentDirectoryDoc(incoming())
+        && incoming().id == studentId
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(studentId)
+        && isBootstrappedAdmin()
+        && isValidStudentDirectoryDoc(incoming())
+        && incoming().id == studentId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(studentId) && isBootstrappedAdmin();
+    }
+
+    match /student_progress/{studentId} {
+      allow get: if isValidId(studentId)
+        && (isBootstrappedAdmin()
+          || (isSignedIn() && studentId == request.auth.uid && existing().ownerUid == request.auth.uid));
+      allow list: if isBootstrappedAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /test/connection {
+      allow get: if isBootstrappedAdmin();
+      allow list, write: if false;
+    }
+  }
+}

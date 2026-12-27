@@ -1,0 +1,29 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "app_config": {
+      "admin_owner": {
+        ".read": "auth != null && auth.token.email_verified == true",
+        ".write": "auth != null && auth.token.email_verified == true && (!data.exists() || data.child('ownerUid').val() == auth.uid)"
+      },
+      "global_model": {
+        ".read": "auth != null && auth.token.email_verified == true",
+        ".write": "auth != null && auth.token.email_verified == true && root.child('app_config/admin_owner/ownerUid').val() == auth.uid"
+      }
+    },
+    "admins": {
+      "$uid": {
+        ".read": "auth != null && auth.token.email_verified == true && auth.uid == $uid",
+        ".write": "auth != null && auth.token.email_verified == true && auth.uid == $uid && root.child('app_config/admin_owner/ownerUid').val() == auth.uid"
+      }
+    },
+    "students": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('app_config/admin_owner/ownerUid').val() == auth.uid",
+      "$studentId": {
+        ".read": "auth != null && auth.token.email_verified == true && (root.child('app_config/admin_owner/ownerUid').val() == auth.uid || auth.uid == $studentId)",
+        ".write": "auth != null && auth.token.email_verified == true && root.child('app_config/admin_owner/ownerUid').val() == auth.uid"
+      }
+    }
+  }
+}

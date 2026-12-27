@@ -4273,9 +4273,7 @@ function UserWorkspace({
                       }}
                     >
                       <pre className="whitespace-pre-wrap break-words">
-                        {notepadDraft || latestHtmlCode || '<main class="jarvis-grid">
-  <article>Semantic HTML5</article>
-</main>'}
+                        {notepadDraft || latestHtmlCode || '<main class="jarvis-grid">\n  <article>Semantic HTML5</article>\n</main>'}
                       </pre>
                     </div>
                   )}
